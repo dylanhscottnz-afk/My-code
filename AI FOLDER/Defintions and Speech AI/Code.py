@@ -2,6 +2,10 @@ from pathlib import Path
 import json
 import math
 import random
+import numpy as np
+
+def sigmoid(x):
+    return 1 / (1 + np.exp(-x))
 
 
 def Find_File(Name):
@@ -24,6 +28,7 @@ def Write_File_Contents(file_path, info):
         return
     with open(file_path, "w", encoding="utf-8") as file:
         json.dump(info, file, indent=4)
+
 
 
 
@@ -130,6 +135,13 @@ def Train():
     for epoch in range(Epochs):
       for Word in Data:
         Letter_Table = Tokenise_String(Word)
+        Target = []
+        Val = Speech_To_Num[Data[Word]["Speech"]]
+        for i in range(1, 7):
+          if Get_Speech_From_Num(i) == Val:
+            Target.append(1)
+          else:
+            Target.append(0)
         Target = Speech_To_Num[Data[Word]["Speech"]]
         Ans_table_1 = []
         for w in range(1, 6):
@@ -149,17 +161,21 @@ def Train():
               Type_Of_Speech_Weights[f"N{w}"]["bias"]
           ))
         
-        z = (
-            Ans_table_1[0] * Type_Of_Speech_Weights["w1"] +
-            Ans_table_1[1] * Type_Of_Speech_Weights["w2"] +
-            Ans_table_1[2] * Type_Of_Speech_Weights["w3"] +
-            Ans_table_1[3] * Type_Of_Speech_Weights["w4"] +
-            Ans_table_1[4] * Type_Of_Speech_Weights["w5"] +
-            Type_Of_Speech_Weights["bias"]
-        )
+        NAnswer = []
+        for i in range(1, 7):
+          z = (
+              Ans_table_1[0] * Type_Of_Speech_Weights["w1"] +
+              Ans_table_1[1] * Type_Of_Speech_Weights["w2"] +
+              Ans_table_1[2] * Type_Of_Speech_Weights["w3"] +
+              Ans_table_1[3] * Type_Of_Speech_Weights["w4"] +
+              Ans_table_1[4] * Type_Of_Speech_Weights["w5"] +
+              Type_Of_Speech_Weights["bias"]
+          )
+          NAnswer.append(sigmoid(z))
 
-        FinalAns = (math.tanh(z) + 1) * 2.5 + 1
-        Error = FinalAns - Target
+          
+        
+        Error = NAnswer - Target
         Gradient = Error * 2.5 * (1 - math.tanh(z) ** 2)
         
         for l in range(1, 6):
@@ -189,7 +205,7 @@ def Test_Type_Of_Speech(Word):
         (Letter_Table[9] * Type_Of_Speech_Weights[f"N{w}"][f"w10"]) +
         Type_Of_Speech_Weights[f"N{w}"]["bias"]
     ))
-    
+  
   z = (
     Ans_table_1[0] * Type_Of_Speech_Weights["w1"] +
     Ans_table_1[1] * Type_Of_Speech_Weights["w2"] +
