@@ -87,8 +87,8 @@ Data = Load_File(Find_File("Def_And_Speech_Training_Data.json"))
 TRAIN = True
 Letters = {}
 Type_Of_Speech_Weights = {}
-Epochs = 50
-lr = 0.0001
+Epochs = 100
+lr = 0.01
 Ans_table_1 = []
 AI_Model_Name = "Def_And_Speech_AI.json"
 
@@ -121,31 +121,28 @@ def Train():
   global Type_Of_Speech_Weights
 
   def Type_Of_Speech_AI():
-    
+    Target = 0
     for w2 in range(1, 6):
       Type_Of_Speech_Weights[f"N{w2}"] = {}
       for w in range(1, 11):
         Type_Of_Speech_Weights[f"N{w2}"][f"w{w}"] = random.uniform(-1, 1)
       Type_Of_Speech_Weights[f"N{w2}"]["bias"] = random.uniform(-1, 1)
-    for i in range(1, 6):
-      Type_Of_Speech_Weights[f"w{i}"] = random.uniform(-1, 1)
-    Type_Of_Speech_Weights["bias"] = random.uniform(-1, 1)
+    for i in range(1, 7):
+      Type_Of_Speech_Weights[f"0N{i}"] = {}
+      for w in range(1, 6):
+        Type_Of_Speech_Weights[f"0N{i}"][f"w{w}"] = random.uniform(-1, 1)
+      Type_Of_Speech_Weights[f"0N{i}"]["bias"] = random.uniform(-1, 1)
       
       
     for epoch in range(Epochs):
-      for Word in Data:
-        Letter_Table = Tokenise_String(Word)
-        Target = []
-        Val = Speech_To_Num[Data[Word]["Speech"]]
-        for i in range(1, 7):
-          if Get_Speech_From_Num(i) == Val:
-            Target.append(1)
-          else:
-            Target.append(0)
+      Words = list(Data)
+      random.shuffle(Words)
+      for Word in Words:
         Target = Speech_To_Num[Data[Word]["Speech"]]
+        Letter_Table = Tokenise_String(Word)
+        NAnswer = []
         Ans_table_1 = []
         for w in range(1, 6):
-
           
           Ans_table_1.append(math.tanh(
               (Letter_Table[0] * Type_Of_Speech_Weights[f"N{w}"][f"w1"]) +
@@ -161,68 +158,87 @@ def Train():
               Type_Of_Speech_Weights[f"N{w}"]["bias"]
           ))
         
-        NAnswer = []
+        
         for i in range(1, 7):
           z = (
-              Ans_table_1[0] * Type_Of_Speech_Weights["w1"] +
-              Ans_table_1[1] * Type_Of_Speech_Weights["w2"] +
-              Ans_table_1[2] * Type_Of_Speech_Weights["w3"] +
-              Ans_table_1[3] * Type_Of_Speech_Weights["w4"] +
-              Ans_table_1[4] * Type_Of_Speech_Weights["w5"] +
-              Type_Of_Speech_Weights["bias"]
+              Ans_table_1[0] * Type_Of_Speech_Weights[f"0N{i}"]["w1"] +
+              Ans_table_1[1] * Type_Of_Speech_Weights[f"0N{i}"]["w2"] +
+              Ans_table_1[2] * Type_Of_Speech_Weights[f"0N{i}"]["w3"] +
+              Ans_table_1[3] * Type_Of_Speech_Weights[f"0N{i}"]["w4"] +
+              Ans_table_1[4] * Type_Of_Speech_Weights[f"0N{i}"]["w5"] +
+              Type_Of_Speech_Weights[f"0N{i}"]["bias"]
           )
           NAnswer.append(sigmoid(z))
 
-          
+        def Adjust():
+          Errors = []
+          Hidden_Errors = []
+
+          for l in range(1, 7):
+            Error = NAnswer[l - 1] - (1 if l == Target else 0)
+            Errors.append(Error)
+
+          for l in range(1, 6):
+            Error = 0
+            for i in range(1, 7):
+              Error += Errors[i - 1] * Type_Of_Speech_Weights[f"0N{i}"][f"w{l}"]
+            Hidden_Errors.append(Error * (1 - Ans_table_1[l - 1] ** 2))
+
+          for l in range(1, 7):
+            Error = Errors[l - 1]
+            for i in range(1, 6):
+              Type_Of_Speech_Weights[f"0N{l}"][f"w{i}"] -= Error * lr * Ans_table_1[i - 1]
+            Type_Of_Speech_Weights[f"0N{l}"]["bias"] -= Error * lr
+
+          for l in range(1, 6):
+            Error = Hidden_Errors[l - 1]
+            for i in range(1, 11):
+              Type_Of_Speech_Weights[f"N{l}"][f"w{i}"] -= Error * lr * Letter_Table[i - 1]
+            Type_Of_Speech_Weights[f"N{l}"]["bias"] -= Error * lr
         
-        Error = NAnswer - Target
-        Gradient = Error * 2.5 * (1 - math.tanh(z) ** 2)
-        
-        for l in range(1, 6):
-          HiddenGradient = Gradient * Type_Of_Speech_Weights[f"w{l}"] * (1 - Ans_table_1[l-1] ** 2)
-          for i in range(1, 11):
-            Type_Of_Speech_Weights[f"N{l}"][f"w{i}"] -= HiddenGradient * lr * Letter_Table[i-1]
-          Type_Of_Speech_Weights[f"N{l}"]["bias"] -= HiddenGradient * lr
-          Type_Of_Speech_Weights[f"w{l}"] -= Gradient * lr * Ans_table_1[l-1]
-        Type_Of_Speech_Weights[f"bias"] -= Gradient * lr
+        Adjust()
           
   Type_Of_Speech_AI()
   Write_File_Contents(Find_File(AI_Model_Name) or AI_Model_Name, Type_Of_Speech_Weights)
+
 def Test_Type_Of_Speech(Word):
   Letter_Table = Tokenise_String(Word)
   Ans_table_1 = []
+  NAnswer = []
+
   for w in range(1, 6):
     Ans_table_1.append(math.tanh(
-        (Letter_Table[0] * Type_Of_Speech_Weights[f"N{w}"][f"w1"]) +
-        (Letter_Table[1] * Type_Of_Speech_Weights[f"N{w}"][f"w2"]) +
-        (Letter_Table[2] * Type_Of_Speech_Weights[f"N{w}"][f"w3"]) +
-        (Letter_Table[3] * Type_Of_Speech_Weights[f"N{w}"][f"w4"]) +
-        (Letter_Table[4] * Type_Of_Speech_Weights[f"N{w}"][f"w5"]) +
-        (Letter_Table[5] * Type_Of_Speech_Weights[f"N{w}"][f"w6"]) +
-        (Letter_Table[6] * Type_Of_Speech_Weights[f"N{w}"][f"w7"]) +
-        (Letter_Table[7] * Type_Of_Speech_Weights[f"N{w}"][f"w8"]) +
-        (Letter_Table[8] * Type_Of_Speech_Weights[f"N{w}"][f"w9"]) +
-        (Letter_Table[9] * Type_Of_Speech_Weights[f"N{w}"][f"w10"]) +
+        (Letter_Table[0] * Type_Of_Speech_Weights[f"N{w}"]["w1"]) +
+        (Letter_Table[1] * Type_Of_Speech_Weights[f"N{w}"]["w2"]) +
+        (Letter_Table[2] * Type_Of_Speech_Weights[f"N{w}"]["w3"]) +
+        (Letter_Table[3] * Type_Of_Speech_Weights[f"N{w}"]["w4"]) +
+        (Letter_Table[4] * Type_Of_Speech_Weights[f"N{w}"]["w5"]) +
+        (Letter_Table[5] * Type_Of_Speech_Weights[f"N{w}"]["w6"]) +
+        (Letter_Table[6] * Type_Of_Speech_Weights[f"N{w}"]["w7"]) +
+        (Letter_Table[7] * Type_Of_Speech_Weights[f"N{w}"]["w8"]) +
+        (Letter_Table[8] * Type_Of_Speech_Weights[f"N{w}"]["w9"]) +
+        (Letter_Table[9] * Type_Of_Speech_Weights[f"N{w}"]["w10"]) +
         Type_Of_Speech_Weights[f"N{w}"]["bias"]
     ))
-  
-  z = (
-    Ans_table_1[0] * Type_Of_Speech_Weights["w1"] +
-    Ans_table_1[1] * Type_Of_Speech_Weights["w2"] +
-    Ans_table_1[2] * Type_Of_Speech_Weights["w3"] +
-    Ans_table_1[3] * Type_Of_Speech_Weights["w4"] +
-    Ans_table_1[4] * Type_Of_Speech_Weights["w5"] +
-    Type_Of_Speech_Weights["bias"]
-  )
-  FinalAns = (math.tanh(z) + 1) * 2.5 + 1
-  
-  
-  
-  return Get_Speech_From_Num(round(FinalAns))
+
+  for i in range(1, 7):
+    z = (
+        Ans_table_1[0] * Type_Of_Speech_Weights[f"0N{i}"]["w1"] +
+        Ans_table_1[1] * Type_Of_Speech_Weights[f"0N{i}"]["w2"] +
+        Ans_table_1[2] * Type_Of_Speech_Weights[f"0N{i}"]["w3"] +
+        Ans_table_1[3] * Type_Of_Speech_Weights[f"0N{i}"]["w4"] +
+        Ans_table_1[4] * Type_Of_Speech_Weights[f"0N{i}"]["w5"] +
+        Type_Of_Speech_Weights[f"0N{i}"]["bias"]
+    )
+    NAnswer.append(sigmoid(z))
+
+  FinalAns = NAnswer.index(max(NAnswer)) + 1
+
+  return Get_Speech_From_Num(FinalAns)
 
 if TRAIN:
   Train()
 else:
   Type_Of_Speech_Weights = Load_File(Find_File(AI_Model_Name))
 
-print(Test_Type_Of_Speech("Lantern"))
+print(Test_Type_Of_Speech("obfuscate"))
