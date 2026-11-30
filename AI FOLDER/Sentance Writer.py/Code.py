@@ -58,7 +58,7 @@ def Train(Text):
     def Make_Phrase_Token(Text):
         return Phrases[Text]
     
-    def Tokenize(Text):
+    def Tokenize(Text, ReturnNum):
         Result = []
         Vocabulary = sorted(Phrases, key=len, reverse=True)
         while Text:
@@ -70,14 +70,21 @@ def Train(Text):
             else:
                 Result.append(Text[0])
                 Text = Text[1:]
-        
-        for i in range(len(Result)):
-            Result[i] = Make_Phrase_Token(Result[i])
+        if ReturnNum:
+            for i in range(len(Result)):
+                Result[i] = Make_Phrase_Token(Result[i])
         
         return Result
-
+    
+    def ValueAnise(Tokens):
+        Table = []
+        for i in range(len(Tokens)):
+            Table.append(Phrase_Values[Tokens[i]])
+        return Table
+    
     Create__Network(1,536, 128, 128, 64, 1000)
     
     for epoch in range(1):
         for i in set(Text):
-            Tokenised_Description = Tokenize(Book[i])
+            Tokenised_Description = Tokenize(Book[i], False)
+            Valued_Description = ValueAnise(Tokenised_Description)
