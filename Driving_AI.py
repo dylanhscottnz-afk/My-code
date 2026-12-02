@@ -2,14 +2,19 @@ import copy
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import random
 import sys
+import tempfile
 
 
 def Locate_Environment():
     filename = "2D_Driving_Environment.py"
-    roots = [Path(__file__).resolve().parent, Path.cwd().resolve()]
+    local = Path(__file__).resolve().with_name(filename)
+    if local.is_file():
+        return local
+    roots = [local.parent, Path.cwd().resolve()]
     for root in roots:
         matches = sorted(root.rglob(filename))
         if matches:
@@ -18,12 +23,7 @@ def Locate_Environment():
 
 
 def Find_File():
-    workspace = Path(".")
-    AllJsonfiles = list(workspace.rglob("*.json"))
-    for file in AllJsonfiles:
-        if file.name == "Driving_AI.json":
-            return file
-    return Path("Driving_AI.json")
+    return Path(__file__).resolve().with_name("Driving_AI.json")
 
 
 def Get_File_Contents(file_path):
@@ -38,8 +38,18 @@ def Write_File_Contents(file_path, info):
     if file_path is None:
         print("Cannot save: no file path provided.")
         return
-    with open(file_path, "w", encoding="utf-8") as file:
-        json.dump(info, file, indent=4)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=file_path.parent,
+                                         prefix=file_path.name + ".", delete=False) as file:
+            temp_path = Path(file.name)
+            json.dump(info, file, indent=4, allow_nan=False)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp_path, file_path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def Load_Environment():
@@ -99,11 +109,14 @@ def Set_Map(Map_Number):
 
 
 epochs = 40
-lr = 0.2
+lr = 0.08
 Clone_Per_Run = 20
+Top_Parents = 4
 TRAIN = True
-TrainWithPreData = False
-MaxTime = 60
+TrainWithPreData = True
+MaxTime = Env.FIRST_LAP_DEADLINE
+Training_Map = 1
+Test_Map = 5
 Training_Clones = {}
 Car_Info = {}
 
@@ -135,26 +148,39 @@ def Create_Random_Weights():
     return weights
 
 
-def Edit_Weights(Weights):
-    Weights = copy.deepcopy(Weights)
+def Weight_Slots(Weights):
     for Num in range(1, 11):
-        for W in range(1, 6):
-            Weights[Num][f"w{W}"] += random.uniform(-lr, lr)
-        Weights[Num]["bias"] += random.uniform(-lr, lr)
+        for key in ("w1", "w2", "w3", "w4", "w5", "bias"):
+            yield Weights[Num], key
+    for layer in ("Speed", "Angle"):
+        for key in ("w1", "w2", "w3", "w4", "w5", "bias"):
+            yield Weights, f"{layer}_{key}"
 
-    for i in range(1, 6):
-        Weights[f"Speed_w{i}"] += random.uniform(-lr, lr)
-        Weights[f"Angle_w{i}"] += random.uniform(-lr, lr)
 
-    Weights["Speed_bias"] += random.uniform(-0.2, 0.2)
-    Weights["Angle_bias"] += random.uniform(-0.2, 0.2)
+def Edit_Weights(Weights, Explore=False):
+    Weights = copy.deepcopy(Weights)
+    slots = list(Weight_Slots(Weights))
+    count, scale = (18, lr * 3) if Explore else (7, lr)
+    for group, key in random.sample(slots, count):
+        group[key] += random.uniform(-scale, scale)
     return Weights
 
 
-File = Find_File()
-Main_Weights = Get_File_Contents(File) if (TrainWithPreData or not TRAIN) else None
-if Main_Weights is None:
-    Main_Weights = Create_Random_Weights()
+def Load_Weights():
+    weights = Get_File_Contents(Find_File())
+    if weights is None:
+        return None
+    try:
+        valid = all(type(group[key]) in (int, float) and math.isfinite(group[key])
+                    for group, key in Weight_Slots(weights))
+    except (KeyError, TypeError, OverflowError):
+        valid = False
+    if not valid:
+        raise ValueError("Driving_AI.json is not compatible. Back it up before starting fresh.")
+    return weights
+
+
+Main_Weights = None
 
 
 def Get_Outputs(Weights, Raycast1, Raycast2, Raycast3, Speed, Angle):
@@ -216,42 +242,41 @@ def Get_Outputs(Weights, Raycast1, Raycast2, Raycast3, Speed, Angle):
     return Speed_Ans, Angle_Ans
 
 
-def Create_Clones(Starting_Weights, Num_Clones):
-    global Training_Clones
-    for i in range(Num_Clones - 1):
-        Training_Clones[f"Clone{i+1}"] = Edit_Weights(Starting_Weights)
-    Training_Clones[f"Clone{Num_Clones}"] = copy.deepcopy(Starting_Weights)
+def Create_Clones(Parents, Num_Clones):
+    for i in range(Num_Clones):
+        if i < len(Parents):
+            weights = copy.deepcopy(Parents[i])
+        else:
+            weights = Edit_Weights(random.choice(Parents), Explore=(i % 5 == 0))
+        Training_Clones[f"Clone{i+1}"] = weights
 
 
-def Start_Race(Weight, Amount, RaceTime):
+def Rank_Result(Progress):
+    if Progress["finished"]:
+        return (1, -Progress["fastest_lap_time"], Progress["average_speed"])
+    return (0, Progress["checkpoint"], Progress["forward_progress"], Progress["average_speed"])
+
+
+def Start_Race(Parents, Amount, RaceTime):
     global Training_Clones, Car_Info
     Training_Clones = {}
     Car_Info = {}
-    Create_Clones(Weight, Amount)
+    Create_Clones(Parents, Amount)
 
+    active = []
     for Car in Training_Clones:
         Spawn_Car(Car)
-        Car_Info[Car] = {"Alive": True, "Score": 0}
+        active.append(Car)
 
-    Alive = len(Training_Clones)
-    Runs = 0
-
-    while Alive > 0 and Runs < RaceTime:
-        Alive = 0
-        for Car, car_weights in Training_Clones.items():
-            if not Car_Info[Car]["Alive"]:
-                continue
-
-            Progress = Check_Progress(Car)
-            if Progress["crashed"]:
-                Car_Info[Car]["Alive"] = False
-                Car_Info[Car]["Score"] = Progress["reward"]
-                continue
-
-            Alive += 1
+    for _ in range(RaceTime):
+        alive = []
+        for Car in active:
             Info = Get_Info(Car)
+            if Info["crashed"]:
+                continue
+            alive.append(Car)
             Speed, Angle = Get_Outputs(
-                car_weights,
+                Training_Clones[Car],
                 Info["raycast1"],
                 Info["raycast2"],
                 Info["raycast3"],
@@ -259,42 +284,77 @@ def Start_Race(Weight, Amount, RaceTime):
                 Info["angle"],
             )
             Change_Value(Car, Speed, Angle)
-            Car_Info[Car]["Score"] = Progress["reward"]
-
+        if not alive:
+            break
+        active = alive
         Update()
         Render()
-        Runs += 1
 
-    for Car in Training_Clones:
-        Car_Info[Car]["Score"] = Check_Progress(Car)["reward"]
-
-    CarNum = max(Car_Info, key=lambda Car: Car_Info[Car]["Score"])
-    print("Winner:", CarNum, "Score:", Car_Info[CarNum]["Score"])
-    return Training_Clones[CarNum]
+    Car_Info = {Car: Check_Progress(Car) for Car in Training_Clones}
+    order = sorted(Car_Info, key=lambda Car: Rank_Result(Car_Info[Car]), reverse=True)
+    winner = order[0]
+    result = Car_Info[winner]
+    outcome = "finished" if result["finished"] else "timed out" if result["timed_out"] else "crashed" if result["crashed"] else "time limit"
+    print(f"Winner: {winner} | {outcome} | checkpoint index {result['checkpoint']} | "
+          f"{result['forward_progress'] / Env.PIXELS_PER_METRE:.1f} m progress | "
+          f"{result['average_speed'] * 3.6 / Env.PIXELS_PER_METRE:.1f} km/h average | "
+          f"{result['elapsed']:.2f} s", flush=True)
+    return [Training_Clones[Car] for Car in order[:Top_Parents]]
 
 
 def Train(Repeats):
     global Main_Weights
+    saved = Load_Weights() if TrainWithPreData else None
+    Main_Weights = saved if saved is not None else Create_Random_Weights()
+    parents = [Main_Weights]
+    file = Find_File()
+    race_steps = math.ceil(MaxTime / Env.DT)
+    print(f"{'Resuming saved weights' if saved is not None else 'Starting with fresh weights'} | {Repeats} generations", flush=True)
     Start_GUI(False)
-    Map = 0
-    for i in range(Repeats):
-        Map = 1
-        Set_Map(Map)
-        Main_Weights = Start_Race(Main_Weights, Clone_Per_Run, MaxTime*30)
+    try:
+        for generation in range(1, Repeats + 1):
+            print(f"Generation {generation}/{Repeats} | Map {Training_Map}", flush=True)
+            Set_Map(Training_Map)
+            parents = Start_Race(parents, Clone_Per_Run, race_steps)
+            Main_Weights = parents[0]
+            Write_File_Contents(file, Main_Weights)
+            Reset()
+        Test_Model(Main_Weights)
+    finally:
+        Close_GUI()
+
+
+def Test_Model(Weights=None):
+    test_map = Env.MAP_DIR / f"map{Test_Map}.txt"
+    training_map = Env.MAP_DIR / f"map{Training_Map}.txt"
+    if (Test_Map == Training_Map or not test_map.is_file()
+            or training_map.is_file() and test_map.read_bytes().strip() == training_map.read_bytes().strip()):
+        print(f"Evaluation skipped: map {Test_Map} must be a separate track at {test_map.name}.", flush=True)
+        return
+    if Weights is None:
+        Weights = Load_Weights()
+        if Weights is None:
+            raise FileNotFoundError("No Driving_AI.json checkpoint to evaluate.")
+    Start_GUI(False)
+    try:
+        print(f"Evaluation only | Map {Test_Map} | No mutations or weight saves", flush=True)
+        Set_Map(Test_Map)
+        Start_Race([Weights], 1, math.ceil(MaxTime / Env.DT))
+    finally:
         Reset()
-    Close_GUI()
-    Write_File_Contents(Find_File(), Main_Weights)
+        Close_GUI()
 
 
-def Test_Model():
-    Start_GUI()
-    Set_Map(5)
-    Start_Race(Main_Weights, 1, MaxTime*30)
-    Reset()
-    Close_GUI()
+if __name__ == "__main__":
+    import argparse
 
-
-
-
-
-Train(epochs)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--epochs", type=int, default=epochs)
+    parser.add_argument("--test", action="store_true", help="Evaluate the saved model without training.")
+    args = parser.parse_args()
+    if args.test or not TRAIN:
+        Test_Model()
+    else:
+        if args.epochs < 1:
+            parser.error("--epochs must be at least 1")
+        Train(args.epochs)

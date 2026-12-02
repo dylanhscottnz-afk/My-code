@@ -1140,7 +1140,7 @@ class DrivingEnvironment:
             r = self.get_rewards(name)
             return dict(crashed=c.crashed, distance=round(c.distance, 2), forward_progress=round(c.progress, 2),
                         fastest_lap_time=c.best_lap_time if c.best_lap_time is not None else 1,
-                        laps=c.laps, average_speed=r['average_speed'], elapsed=round(c.elapsed, 2),
+                        laps=c.laps, checkpoint=c.checkpoint, average_speed=r['average_speed'], elapsed=round(c.elapsed, 2),
                         reward=r['total'], timed_out=c.timed_out, finished=c.finished)
 
     def get_results(self, name):
