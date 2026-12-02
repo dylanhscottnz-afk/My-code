@@ -1,9 +1,10 @@
 """Offline PolyTrack environment compatible with the original driving AI.
-Dual backend: native PolySim or experimental offline PolyTrack 0.6.2 browser worker.
+Dual backend: native PolySim or the offline PolyTrack 0.6.2 browser worker.
 Browser mode streams the actual game page. Both retain the 150m sensor range.
 Run --setup-viewer before training; --setup installs the native bridge if needed.
 """
 import atexit
+from collections import OrderedDict
 import hashlib
 import json
 import math
@@ -109,8 +110,8 @@ fn run() -> Result<()> {
     let args: Vec<String>=std::env::args().collect();
     let track=std::fs::read_to_string(args.get(2).ok_or_else(||anyhow!("missing track"))?)?;
     let prepared=PreparedTrack::from_export_string(track.trim())?;
-    let triangles=prepared.ai_triangles();
-    let meta=json!({"start":prepared.start_position(),"quaternion":prepared.ai_start_quaternion(),"checkpoints":prepared.max_checkpoint(),"vertices":triangles,"checkpoint_positions":prepared.ai_checkpoint_positions(),"finish_positions":prepared.ai_finish_positions()});
+    let mut meta=json!({"start":prepared.start_position(),"quaternion":prepared.ai_start_quaternion(),"checkpoints":prepared.max_checkpoint(),"checkpoint_positions":prepared.ai_checkpoint_positions(),"finish_positions":prepared.ai_finish_positions()});
+    if !args.iter().any(|a|a=="--no-geometry") { meta["vertices"]=json!(prepared.ai_triangles()); }
     if args.iter().any(|a|a=="--geometry-only") { emit(json!({"ok":meta}))?; return Ok(()); }
     let engine=create_engine();
     let (physics,_)=PolyTrackPhysics::from_file(&engine,args.get(1).ok_or_else(||anyhow!("missing wasm"))?.as_str())?;
@@ -186,12 +187,17 @@ def Setup(wasm_path=None):
 
 
 class Bridge:
-    def __init__(self, map_file):
+    def __init__(self, map_file, include_geometry=True):
         if not BIN.is_file() or not _valid_wasm(WASM):
             raise RuntimeError('Run 2D_Driving_Environment.py --setup first.')
-        self.process = subprocess.Popen([str(BIN), str(WASM), str(map_file)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        args = [str(BIN), str(WASM), str(map_file)]
+        if not include_geometry:
+            args.append('--no-geometry')
+        self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         try:
             self.meta = self._read()
+            if not include_geometry:
+                self.meta.pop('vertices', None)
         except BaseException:
             self.close()
             raise
@@ -262,6 +268,11 @@ class TrackGeometry:
                 raise RuntimeError('Install raycast dependency: python3 -m pip install rtree') from e
         self.minimum = self.vertices.min(axis=0)
         self.maximum = self.vertices.max(axis=0)
+        self._ray_cache = {}
+        self._floor_steps = np.arange(1., MAX_RAY_METRES+.1, 1.5)
+        angles = np.deg2rad([-45.,0.,45.])
+        self._ray_cos = np.cos(angles)[None,:,None]
+        self._ray_sin = np.sin(angles)[None,:,None]
 
     def distances(self, origins, directions):
         import numpy as np
@@ -280,10 +291,25 @@ class TrackGeometry:
         import numpy as np
         if not cars:
             return []
-        # Exact identical poses share a result (especially at the start of a generation).
-        poses = np.asarray([(*c.position, *c.quaternion) for c in cars], dtype=float)
-        unique, inverse = np.unique(poses, axis=0, return_inverse=True)
-        xyz, q = unique[:, :3], unique[:, 3:]
+        # Reuse only exact poses, both among clones and between adjacent updates.
+        keys = [(forward_sign, *c.position, *c.quaternion) for c in cars]
+        cache = getattr(self, '_ray_cache', {})
+        current = dict.fromkeys(keys)
+        misses = []
+        for k in current:
+            if k in cache:
+                current[k] = cache[k]
+            else:
+                misses.append(k)
+        if misses:
+            current.update(zip(misses, self._cast(misses, forward_sign)))
+        self._ray_cache = current
+        return [list(current[k]) for k in keys]
+
+    def _cast(self, misses, forward_sign):
+        import numpy as np
+        poses = np.asarray(misses, dtype=float)[:,1:]
+        xyz, q = poses[:, :3], poses[:, 3:]
         q = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
         v, w = q[:, :3], q[:, 3:]
         def rotate(axis):
@@ -292,12 +318,11 @@ class TrackGeometry:
         up = rotate(np.array([0.,1.,0.]))
         forward = rotate(np.array([0.,0.,float(forward_sign)]))
         right = np.cross(forward, up)
-        angles = np.deg2rad([-45.,0.,45.])
         origins = np.repeat(xyz + up*.25, 3, axis=0)
-        directions = (forward[:,None,:]*np.cos(angles)[None,:,None] + right[:,None,:]*np.sin(angles)[None,:,None]).reshape(-1,3)
+        directions = (forward[:,None,:]*self._ray_cos + right[:,None,:]*self._ray_sin).reshape(-1,3)
         ups = np.repeat(up, 3, axis=0)
         wall = np.minimum(self.distances(origins, directions), MAX_RAY_METRES)
-        steps = np.arange(1., MAX_RAY_METRES+.1, 1.5)
+        steps = self._floor_steps
         edge = np.full(len(origins), MAX_RAY_METRES)
         # Preserve the original 1.5m sampling resolution, but stop probing a ray
         # once an edge has been found or the next probe is farther than its wall.
@@ -321,7 +346,7 @@ class TrackGeometry:
                 edge[ids[found]] = batch[missing[found].argmax(axis=1)]
                 survivors.append(ids[~found])
             active = np.concatenate(survivors)
-        return np.clip(np.minimum(wall,edge)*RAY_PIXELS_PER_METRE, 0, 400).reshape(-1,3)[inverse].tolist()
+        return np.clip(np.minimum(wall,edge)*RAY_PIXELS_PER_METRE, 0, 400).reshape(-1,3).tolist()
 
 
 @dataclass
@@ -353,6 +378,7 @@ class Car:
 
 
 VIEWER_PORT = int(os.environ.get('POLYTRACK_PORT', '8080'))
+VIEWER_REALTIME = os.environ.get('POLYTRACK_REALTIME') == '1'
 VIEWER_JS = BUILD / 'three-0.160.0.module.js'
 THREE_URL = 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js'
 
@@ -518,13 +544,53 @@ BROWSER_GAME = BUILD / 'polytrack-browser-062'
 BROWSER_REPO = 'https://github.com/StaticQuasar931/Polytrack-0.6.2.git'
 BROWSER_BRANCH = 'Leaderboard-Testing'
 BROWSER_ANCHOR = ',ee=0;d.setAnimationLoop('
-BROWSER_LAUNCH = ',ee=0;window.__aiLoadTrack=(code)=>{const parsed=Ml.A.fromExportString(code);if(!parsed)throw new Error("Invalid track export");J(parsed.trackMetadata,parsed.trackData,"custom",[],null);return true;};d.setAnimationLoop('
+BROWSER_WORKER_ANCHOR = 'onmessage=r;let a=performance.now(),o=0;'
+BROWSER_WORKER_STEP = r'''onmessage=(event)=>{
+    const req=event.data?.polytrackAiStep;
+    if(!req){r(event);return;}
+    try {
+        const samples=[],last=[];
+        for(const c of req.cars){
+            const car=e.find(v=>v.id===c.native);
+            if(!car || !car.hasStarted || !car.isPaused) throw Error('AI car not ready: '+c.native);
+            const controls={up:!!c.up,down:!!c.down,left:!!c.left,right:!!c.right,reset:false};
+            let final=null,ticks=0,impulse=0,airborne_ticks=0,trailing_air=0;
+            for(let j=0;j<req.ticks&&car.frames<Qa.maxFrames;j++){
+                final=n(car,controls);
+                car.frames++;ticks++;
+                const view=new DataView(final),flags=view.getUint8(11);
+                const countOffset=42+((flags&2)?3:0);
+                const count=view.getUint8(countOffset);
+                if(count>4)throw Error('Invalid collision count');
+                for(let k=0;k<count;k++)impulse=Math.max(impulse,Math.abs(view.getFloat32(countOffset+1+4*k,true)));
+                if(flags&0x78)trailing_air=0;
+                else {airborne_ticks++;trailing_air++;}
+                if(flags&2)break;
+            }
+            if(final){
+                samples.push({buffer:final,ticks,impulse,airborne_ticks,trailing_air});
+                if(c.visible)last.push(final.slice(0));
+            }
+        }
+        if(last.length)postMessage({messageType:Ki.UpdateResult,carStateBuffers:last},{transfer:last});
+        postMessage({polytrackAiResult:req.id,samples},{transfer:samples.map(s=>s.buffer)});
+    } catch(err){postMessage({polytrackAiResult:req.id,error:String(err)});}
+};let a=performance.now(),o=0;'''
+
+BROWSER_FIRST_RUN = 'this.isFirstSession()?{type:"tutorial"}:null'
+BROWSER_LAUNCH = ',ee=0;window.__aiLoadTrack=(code)=>{const parsed=Ml.A.fromExportString(code);if(!parsed)throw new Error("Invalid track export");t.addCompleteListener(()=>J(parsed.trackMetadata,parsed.trackData,"custom",[],null));return true;};d.setAnimationLoop('
 
 BROWSER_HOOK = r'''
 (() => {
   const NativeWorker = window.Worker;
   const send = NativeWorker.prototype.postMessage;
-  const H = window.__aiHook = {worker:null, live:null, template:null, started:false, active:false, ids:new Map(), states:new Map(), error:null, epoch:0};
+  const H = window.__aiHook = {worker:null, live:null, template:null, started:false, active:false, ids:new Map(), error:null, serial:0, pending:null};
+  const finish = (error, samples) => {
+    const p=H.pending;
+    if(!p)return;
+    H.pending=null;clearTimeout(p.timer);
+    if(error)p.reject(Error(error));else p.resolve(samples);
+  };
   const post = (w, msg) => send.call(w, msg);
   const control = (w,id,c) => post(w,{messageType:6,carId:id,up:!!c.up,right:!!c.right,down:!!c.down,left:!!c.left,reset:false});
   const pause = (w,id,p) => post(w,{messageType:7,carId:id,isPaused:p});
@@ -544,28 +610,24 @@ BROWSER_HOOK = r'''
   window.Worker = class extends NativeWorker {
     constructor(url,options){
       super(url,options);
-      this.addEventListener('error',e=>{if(this===H.worker)H.error=String(e.message||'Simulation worker error')});
+      this.addEventListener('error',e=>{
+        if(this!==H.worker)return;
+        H.error=String(e.message||'Simulation worker error');finish(H.error);
+      });
       this.addEventListener('message',e=>{
-        if(this!==H.worker || !H.active || !e.data?.carStateBuffers)return;
-        try{
-          for(const b of e.data.carStateBuffers){
-            const s=decode(b);if(!H.ids.has(s.native))continue;
-            const p=H.states.get(s.native);s.ticks=(p?.ticks||0)+1;
-            s.impulse=Math.max(s.impulse,p?.impulse||0);
-            s.airborne_ticks=(p?.airborne_ticks||0)+(s.grounded?0:1);
-            s.trailing_air=s.grounded?0:(p?.trailing_air||0)+1;
-            H.states.set(s.native,s);
-          }
-        }catch(err){H.error=String(err)}
+        if(this!==H.worker || !H.pending || e.data?.polytrackAiResult!==H.pending.id)return;
+        finish(e.data.error,e.data.samples);
       });
     }
     postMessage(m,transfer){
       if(m && typeof m==='object'){
         if(m.messageType===3 && m.carRecording==null && typeof m.trackData==='string' && m.mountainVertices!=null){
           // Capture the real game's track and mountain mesh before any transfer.
-          H.worker=this;H.live=m.carId;H.template=structuredClone(m);H.started=false;H.active=false;H.ids.clear();H.states.clear();H.epoch++;
+          finish('The native race changed during an AI step.');
+          H.worker=this;H.live=m.carId;H.template=structuredClone(m);H.started=false;H.active=false;H.ids.clear();
         }
         if(this===H.worker && m.carId===H.live){
+          if(H.active && m.messageType===5)return;
           if(m.messageType===5){H.started=true;const result=arguments.length>1?send.call(this,m,transfer):send.call(this,m);pause(this,H.live,true);return result;}
           if(H.active && (m.messageType===6||m.messageType===7))return;
           if(H.active && m.messageType===4)H.error='The game discarded the controlled player; restart the run.';
@@ -574,28 +636,45 @@ BROWSER_HOOK = r'''
       return arguments.length>1?send.call(this,m,transfer):send.call(this,m);
     }
   };
-  H.activate=()=>{if(!H.worker||!H.template||!H.started)throw Error('Native race not ready');H.active=true;H.error=null;pause(H.worker,H.live,true);};
+  H.activate=()=>{
+    if(H.error)throw Error(H.error);
+    if(!H.worker||!H.template)throw Error('Native race not ready');
+    H.active=true;
+    if(!H.started)post(H.worker,{messageType:5,carId:H.live,targetSimulationTimeFrames:null});
+    H.started=true;
+    pause(H.worker,H.live,true);
+  };
   H.spawn=(id,visible)=>{
     if(!H.active)throw Error('Native race not active');
     const n=visible?H.live:20000+id;
     if(n>65535||H.ids.has(n))throw Error('Browser car ID collision or car limit');
-    H.ids.set(n,id);H.states.delete(n);
+    H.ids.set(n,id);
     if(!visible){post(H.worker,{...structuredClone(H.template),carId:n,carRecording:null});post(H.worker,{messageType:5,carId:n,targetSimulationTimeFrames:null});pause(H.worker,n,true);}
     else {control(H.worker,n,{});pause(H.worker,n,true);}
     return n;
   };
-  H.delete=(ids)=>{for(const [n,id] of [...H.ids]){if(!ids.includes(id))continue;pause(H.worker,n,true);control(H.worker,n,{});if(n!==H.live)post(H.worker,{messageType:4,carId:n});H.ids.delete(n);H.states.delete(n);}};
+  H.delete=(ids)=>{for(const [n,id] of [...H.ids]){if(!ids.includes(id))continue;pause(H.worker,n,true);control(H.worker,n,{});if(n!==H.live)post(H.worker,{messageType:4,carId:n});H.ids.delete(n);}};
   H.step=async ({ticks,cars})=>{
     if(H.error)throw Error(H.error);
+    if(H.pending)throw Error('Overlapping native steps');
     const byId=new Map([...H.ids].map(([n,id])=>[id,n]));
-    H.states.clear();
-    for(const c of cars){const n=byId.get(c.id);if(n===undefined)throw Error('Missing native car '+c.id);control(H.worker,n,c);pause(H.worker,n,false);}
-    await new Promise(r=>setTimeout(r,Math.max(10,ticks)));
-    for(const c of cars)pause(H.worker,byId.get(c.id),true);
-    // Allow the worker's final state messages to arrive before draining the batch.
-    await new Promise(r=>setTimeout(r,15));
-    if(H.error)throw Error(H.error);
-    return cars.map(c=>({id:c.id,state:H.states.get(byId.get(c.id))||null}));
+    const requests=cars.map(c=>{
+      const native=byId.get(c.id);
+      if(native===undefined)throw Error('Missing native car '+c.id);
+      return {...c,native,visible:native===H.live};
+    });
+    const id=++H.serial;
+    const samples=await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>finish('Timed out waiting for native PolyTrack physics'),10000);
+      H.pending={id,resolve,reject,timer};
+      post(H.worker,{polytrackAiStep:{id,ticks:Math.max(1,Math.min(1000,Math.trunc(ticks))),cars:requests}});
+    });
+    const states=new Map();
+    for(const {buffer,...stats} of samples){
+      const s=decode(buffer);
+      states.set(s.native,{...s,...stats});
+    }
+    return requests.map(c=>({id:c.id,state:states.get(c.native)||null}));
   };
 })();
 '''
@@ -606,11 +685,19 @@ def _browser_main():
     if not path.is_file():
         raise RuntimeError('Run 2D_Driving_Environment.py --setup-browser first.')
     raw = path.read_text(encoding='utf-8')
-    if raw.count(BROWSER_ANCHOR) != 1 or 'Ml.A.fromExportString' not in raw:
+    if raw.count(BROWSER_ANCHOR) != 1 or raw.count(BROWSER_FIRST_RUN) != 1 or 'Ml.A.fromExportString' not in raw:
         raise RuntimeError('Browser build does not match the supported 0.6.2 launch hook; refusing to run.')
     if not _valid_wasm(BROWSER_GAME / 'polytrack_physics.wasm'):
         raise RuntimeError('Browser physics checksum does not match PolyTrack 0.6.2.')
-    return raw.replace(BROWSER_ANCHOR, BROWSER_LAUNCH, 1).encode('utf-8')
+    return raw.replace(BROWSER_FIRST_RUN, 'null', 1).replace(BROWSER_ANCHOR, BROWSER_LAUNCH, 1).encode('utf-8')
+
+
+def _browser_worker():
+    path = BROWSER_GAME / 'simulation_worker.bundle.js'
+    raw = path.read_text(encoding='utf-8')
+    if raw.count(BROWSER_WORKER_ANCHOR) != 1 or 'function n(e,r){t.ccall("updateCarModel"' not in raw:
+        raise RuntimeError('Browser physics worker does not match the supported PolyTrack 0.6.2 version.')
+    return raw.replace(BROWSER_WORKER_ANCHOR, BROWSER_WORKER_STEP, 1).encode('utf-8')
 
 
 def Setup_Browser():
@@ -618,6 +705,7 @@ def Setup_Browser():
     if not (BROWSER_GAME / 'main.bundle.js').is_file():
         subprocess.run(['git','clone','--depth','1','--single-branch','--branch',BROWSER_BRANCH,BROWSER_REPO,str(BROWSER_GAME)],check=True)
     _browser_main()
+    _browser_worker()
     try:
         import playwright.sync_api
     except ImportError as e:
@@ -627,7 +715,7 @@ def Setup_Browser():
     if not BIN.is_file() or not _valid_wasm(WASM) or not (BUILD / 'browser-geometry-v1').is_file():
         Setup()
         (BUILD / 'browser-geometry-v1').write_text('1')
-    print('Browser mode installed. Use Start_GUI(True).', flush=True)
+    print('Browser mode installed. Verify it with --browser-smoke-test or open it with --browser-preview.', flush=True)
 
 
 FRAME_HTML = r'''<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>PolyTrack native browser</title><style>body{margin:0;background:#101827;color:white;font:15px system-ui,sans-serif}header{padding:12px;background:#192534;display:flex;gap:18px;flex-wrap:wrap}img{display:block;width:100%;max-height:calc(100dvh - 75px);object-fit:contain}small{color:#9bd3ff}</style></head><body><header><strong>POLYTRACK / ACTUAL GAME</strong><span id="status">Connecting…</span><small id="info">Waiting for the browser</small></header><img id="screen" alt="Live game stream"><script>
@@ -642,6 +730,7 @@ class NativeFrameViewer:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from urllib.parse import urlsplit
         self.lock=threading.Lock();self.frame=b'';self.seq=0;self.timestamp=time.time();self.info='Loading original game';self.running=True
+        self.last_viewed = -math.inf
         viewer=self
         class Handler(BaseHTTPRequestHandler):
             def log_message(self,*args): pass
@@ -651,7 +740,9 @@ class NativeFrameViewer:
                 path=urlsplit(self.path).path
                 with viewer.lock:
                     if path=='/': data,kind=FRAME_HTML.encode(),'text/html; charset=utf-8'
-                    elif path=='/native-state': data,kind=json.dumps(dict(seq=viewer.seq,time=viewer.timestamp,info=viewer.info,running=viewer.running)).encode(),'application/json'
+                    elif path=='/native-state':
+                        viewer.last_viewed = time.monotonic()
+                        data,kind=json.dumps(dict(seq=viewer.seq,time=viewer.timestamp,info=viewer.info,running=viewer.running)).encode(),'application/json'
                     elif path=='/frame.jpg' and viewer.frame: data,kind=viewer.frame,'image/jpeg'
                     else: self.send_error(404);return
                 try:
@@ -662,6 +753,8 @@ class NativeFrameViewer:
         print('OPEN NATIVE POLYTRACK WINDOW: '+Viewer_URL(self.server.server_port),flush=True)
     def status(self,info,running=True):
         with self.lock:self.info=str(info);self.running=running
+    def has_viewer(self):
+        with self.lock:return time.monotonic() - self.last_viewed < 4
     def publish(self,frame,info):
         with self.lock:self.frame=frame;self.seq+=1;self.timestamp=time.time();self.info=info;self.running=True
     def close(self):
@@ -673,12 +766,13 @@ class BrowserSession:
         from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
         from urllib.parse import urlsplit
         from playwright.sync_api import sync_playwright
-        patched = _browser_main()
+        patches = {'/main.bundle.js': _browser_main(), '/simulation_worker.bundle.js': _browser_worker()}
         class Assets(SimpleHTTPRequestHandler):
             def __init__(self,*a,**k):super().__init__(*a,directory=str(BROWSER_GAME),**k)
             def log_message(self,*a):pass
             def do_GET(self):
-                if urlsplit(self.path).path=='/main.bundle.js':
+                patched = patches.get(urlsplit(self.path).path)
+                if patched is not None:
                     self.send_response(200);self.send_header('Content-Type','application/javascript');self.send_header('Content-Length',str(len(patched)));self.send_header('Cache-Control','no-store');self.end_headers()
                     try:self.wfile.write(patched)
                     except OSError:pass
@@ -689,7 +783,8 @@ class BrowserSession:
         self.pw=self.browser=self.context=self.page=None
         try:
             self.pw=sync_playwright().start()
-            self.browser=self.pw.chromium.launch(headless=True,args=['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-background-networking','--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows'])
+            executable = os.environ.get('POLYTRACK_CHROMIUM_EXECUTABLE')
+            self.browser=self.pw.chromium.launch(headless=True,executable_path=executable,args=['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-background-networking','--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows'])
             self.context=self.browser.new_context(viewport={'width':960,'height':540},device_scale_factor=1,service_workers='block')
             # Offline/private: no leaderboard submissions or external site connections.
             self.context.route('**/*',lambda route: route.continue_() if route.request.url.startswith(self.origin+'/') else route.abort())
@@ -704,13 +799,15 @@ class BrowserSession:
         self.page.goto(self.origin+'/',wait_until='domcontentloaded',timeout=60000)
         self.page.wait_for_function('typeof window.__aiLoadTrack === "function"',timeout=60000)
         self.page.evaluate('(code)=>window.__aiLoadTrack(code)',code)
-        self.page.wait_for_function('window.__aiHook?.template && window.__aiHook?.started',timeout=60000)
+        self.page.wait_for_function('window.__aiHook?.template || window.__aiHook?.error',timeout=60000)
         self.page.evaluate('()=>window.__aiHook.activate()')
     def call(self,fn,args):
         return self.page.evaluate('(p)=>window.__aiHook[p.fn](...p.args)',dict(fn=fn,args=args))
     def capture(self,viewer,info,force=False):
         now=time.monotonic()
-        if not force and now-self.last_capture<.10:return
+        if not force and (now-self.last_capture<.125 or not viewer.has_viewer()):
+            viewer.status(info)
+            return
         self.last_capture=now
         frame=self.page.screenshot(type='jpeg',quality=68,timeout=3000)
         viewer.publish(frame,info)
@@ -730,10 +827,15 @@ class BrowserBridge:
     The Rust utility only decodes static geometry for sensors/checkpoint rewards.
     One visible native player; additional independent cars run in the same worker.
     """
-    def __init__(self,map_file,session):
+    def __init__(self,map_file,session,meta=None):
         self.session=session;self.states={};self.visible_used=False
-        result=subprocess.run([str(BIN),str(WASM),str(map_file),'--geometry-only'],capture_output=True,text=True,check=True,timeout=60)
-        value=json.loads(result.stdout.splitlines()[0]);self.meta=value['ok']
+        if meta is None:
+            result=subprocess.run([str(BIN),str(WASM),str(map_file),'--geometry-only'],capture_output=True,text=True,check=True,timeout=60)
+            if result.returncode:
+                raise RuntimeError('Cannot decode PolyTrack map: '+(result.stdout or result.stderr).strip())
+            self.meta=json.loads(result.stdout.splitlines()[0])['ok']
+        else:
+            self.meta=meta
         if 'checkpoint_positions' not in self.meta or 'finish_positions' not in self.meta:
             raise RuntimeError('Rebuild the static geometry helper with --setup-browser.')
         self.session.load(map_file.read_text().strip())
@@ -780,6 +882,8 @@ class DrivingEnvironment:
         self.lock = threading.RLock()
         self.bridge = None
         self.geometry = None
+        self._bridge_map_key = None
+        self._geometry_cache = OrderedDict()
         self.cars = {}
         self._next_id = 1
         self._native_id = 1
@@ -789,7 +893,6 @@ class DrivingEnvironment:
         self.tick_fraction = 0.0
         self.window = None
         self.viewer = None
-        self._last_frame = 0.0
         self._closed = False
         self.start_rays = None
         self._warned_maps = set()
@@ -799,6 +902,7 @@ class DrivingEnvironment:
         self.browser_mode = False
         self.browser_session = None
         self._viewer_error_at = 0.0
+        self._last_render_at = 0.0
 
     def _map_path(self, n):
         p = MAP_DIR / f'map{n}.txt'
@@ -814,37 +918,49 @@ class DrivingEnvironment:
     def _ensure(self):
         if self.bridge is not None:
             return
+        map_file, key = self._map_key(self.map_number)
+        cached = self._geometry_cache.get((self.browser_mode, key))
         if self.browser_mode:
             if self.browser_session is None:
                 raise RuntimeError("Call Start_GUI(True) before selecting a map.")
             if self.viewer is not None:self.viewer.status(f"Loading actual PolyTrack map {self.map_number}")
-            bridge = BrowserBridge(self._map_path(self.map_number), self.browser_session)
+            bridge = BrowserBridge(map_file, self.browser_session, cached[3] if cached else None)
         else:
-            bridge = Bridge(self._map_path(self.map_number))
+            bridge = Bridge(map_file, include_geometry=cached is None)
         try:
-            geometry = TrackGeometry(bridge.meta['vertices'])
-            # Determine whether the game's car model uses +Z or -Z as forward.
-            first = bridge.call('spawn', id=0)
-            current = first
-            for _ in range(8):
-                current = bridge.call('step', ticks=250, cars=[dict(id=0, up=True, down=False, left=False, right=False)])[0]['state']
-                import numpy as np
-                delta = np.asarray(current['position']) - np.asarray(first['position'])
-                axis = _rotate([0, 0, 1], first['quaternion'])
-                along = float(np.dot(delta, axis))
-                if abs(along) > 0.25:
-                    self.forward_sign = 1 if along > 0 else -1
-                    break
+            if cached:
+                geometry, self.forward_sign, self.start_rays, _ = cached
+                self._geometry_cache.move_to_end((self.browser_mode, key))
             else:
-                raise RuntimeError('Could not calibrate forward direction. Try a track with a clear start.')
-            bridge.call('delete', ids=[0])
+                geometry = TrackGeometry(bridge.meta.pop('vertices'))
+                self.start_rays = None
+                # Determine whether the game's car model uses +Z or -Z as forward.
+                first = bridge.call('spawn', id=0)
+                for _ in range(8):
+                    current = bridge.call('step', ticks=250, cars=[dict(id=0, up=True, down=False, left=False, right=False)])[0]['state']
+                    axis = _rotate([0, 0, 1], first['quaternion'])
+                    along = sum((a-b)*x for a,b,x in zip(current['position'],first['position'],axis))
+                    if abs(along) > 0.25:
+                        self.forward_sign = 1 if along > 0 else -1
+                        break
+                else:
+                    raise RuntimeError('Could not calibrate forward direction. Try a track with a clear start.')
+                bridge.call('delete', ids=[0])
+                self._geometry_cache[(self.browser_mode, key)] = (geometry, self.forward_sign, None, bridge.meta)
+                while len(self._geometry_cache) > 5:
+                    self._geometry_cache.popitem(last=False)
+                print("Raycast engine: " + geometry.ray_backend, flush=True)
         except BaseException:
             bridge.close()
             raise
         self.bridge, self.geometry = bridge, geometry
-        print("Raycast engine: " + geometry.ray_backend, flush=True)
-        self.start_rays = None
+        self._bridge_map_key = key
         self.tick_fraction = 0.0
+
+    def _map_key(self, number):
+        path = self._map_path(number).resolve()
+        stat = path.stat()
+        return path, (path, stat.st_mtime_ns, stat.st_size)
 
     def _yaw(self, q, fallback=0):
         x, _, z = _rotate([0, 0, self.forward_sign], q)
@@ -856,10 +972,17 @@ class DrivingEnvironment:
         if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= 5:
             raise ValueError('Map_Number must be an integer from 1 to 5')
         with self.lock:
+            _, key = self._map_key(number)
+            reuse = self.bridge is not None and not self.browser_mode and key == self._bridge_map_key
+            if reuse:
+                if self.cars:
+                    self.bridge.call('delete', ids=[c.native_id for c in self.cars.values()])
+                self.tick_fraction = 0.0
+            else:
+                self._stop_bridge()
             self.cars.clear()
             self.generation += 1
             self._next_id = self._native_id = 1
-            self._stop_bridge()
             self.map_number = number
             self._closed = False
             self._ensure()
@@ -888,6 +1011,9 @@ class DrivingEnvironment:
             c.last_frames = s['frames']
             if self.start_rays is None:
                 self.start_rays = self.geometry.sensors([c], self.forward_sign)[0]
+                key = self.browser_mode, self._bridge_map_key
+                geometry, sign, _, meta = self._geometry_cache[key]
+                self._geometry_cache[key] = geometry, sign, self.start_rays, meta
             c.rays = list(self.start_rays)
             c.crashed = self._closed
             self.cars[name] = c
@@ -1041,7 +1167,7 @@ class DrivingEnvironment:
     def _stop_bridge(self):
         if self.bridge:
             self.bridge.close()
-        self.bridge = self.geometry = None
+        self.bridge = self.geometry = self._bridge_map_key = None
 
     def shutdown(self):
         with self.lock:
@@ -1069,7 +1195,7 @@ class DrivingEnvironment:
                     except BaseException:
                         self.browser_session.close();self.browser_session=None;raise
                 else:self.viewer=LiveViewer()
-            self.window=WindowHandle(self);self._closed=False;self._last_frame=0.0
+            self.window=WindowHandle(self);self._closed=False;self._last_render_at=0.0
             self._publish_viewer(force=True)
         return True
 
@@ -1097,9 +1223,11 @@ class DrivingEnvironment:
 
     def render(self, caption=''):
         if self.window is None or self.viewer is None:return
-        wait=DT-(time.perf_counter()-self._last_frame)
-        if wait>0:time.sleep(wait)
-        self._last_frame=time.perf_counter()
+        if VIEWER_REALTIME:
+            wait = DT - (time.perf_counter() - self._last_render_at)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_render_at = time.perf_counter()
         self._publish_viewer(caption)
 
     def close_gui(self):
@@ -1161,7 +1289,7 @@ def Smoke_Test():
     assert all(0 <= end[f'raycast{i}'] <= 400 for i in (1,2,3))
     assert Get_Info(a)['position'] != Get_Info(b)['position'], 'Controls did not separate cars'
     Reset()
-    print('PolySim smoke test passed.')
+    print(('Browser PolyTrack' if _env.browser_mode else 'PolySim') + ' smoke test passed.')
 
 
 def Self_Test():
@@ -1171,7 +1299,11 @@ def Self_Test():
     assert np.allclose(_rotate([0,0,1],[0,1,0,0]),[0,0,-1])
     # Test a synthetic 10m wide flat surface using analytic ray intersections.
     class Flat(TrackGeometry):
-        def __init__(self): pass
+        def __init__(self):
+            self._floor_steps = np.arange(1., MAX_RAY_METRES+.1, 1.5)
+            angles = np.deg2rad([-45.,0.,45.])
+            self._ray_cos = np.cos(angles)[None,:,None]
+            self._ray_sin = np.sin(angles)[None,:,None]
         def distances(self, origins, directions):
             o,d=np.asarray(origins),np.asarray(directions)
             result=np.full(len(o),np.inf)
@@ -1229,6 +1361,7 @@ if __name__ == '__main__':
                 Reset()
                 ids = [Spawn_Car(f'Demo {i+1}') for i in range(5)]
                 for _ in range(900):
+                    frame_started = time.perf_counter()
                     for i, name in enumerate(ids):
                         info = Get_Info(name)
                         if not info['crashed']:
@@ -1236,6 +1369,7 @@ if __name__ == '__main__':
                             Change_Value(name, .3+i*.1, info['angle']+turn)
                     Update()
                     Render('Demo controls — Ctrl+C to stop')
+                    time.sleep(max(0, DT - (time.perf_counter() - frame_started)))
                     if all(Check_Progress(name)['crashed'] for name in ids):
                         break
                 time.sleep(1)
@@ -1244,8 +1378,24 @@ if __name__ == '__main__':
     if args.self_test: Self_Test()
     if args.smoke_test: Smoke_Test()
     if args.browser_smoke_test:
+        from urllib.request import ProxyHandler, build_opener
+
         Start_GUI(True)
-        try:Smoke_Test()
-        finally:Close_GUI()
+        try:
+            opener = build_opener(ProxyHandler({}))
+            url = f'http://127.0.0.1:{_env.viewer.server.server_port}/'
+            # Both runs must keep the same viewer available on the same port.
+            previous = 0
+            for _ in range(2):
+                Smoke_Test()
+                with opener.open(url + 'native-state', timeout=5) as response:
+                    seq = json.load(response)['seq']
+                    assert seq > previous, 'Native viewer did not publish a new frame'
+                    previous = seq
+                with opener.open(url + 'frame.jpg', timeout=5) as response:
+                    assert response.read(3) == b'\xff\xd8\xff', 'Native viewer did not stream a JPEG'
+            print('Native viewer served frames across two races.')
+        finally:
+            Close_GUI()
     if not (args.setup or args.self_test or args.smoke_test or args.setup_viewer or args.preview or args.setup_browser or args.browser_preview or args.browser_smoke_test):
         parser.print_help()
