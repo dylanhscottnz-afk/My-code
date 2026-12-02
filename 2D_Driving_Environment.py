@@ -177,6 +177,7 @@ def Setup(wasm_path=None):
     build_env=os.environ.copy()
     for key,value in {'CARGO_BUILD_JOBS':'1','CARGO_PROFILE_RELEASE_LTO':'false','CARGO_PROFILE_RELEASE_CODEGEN_UNITS':'16','CARGO_PROFILE_RELEASE_OPT_LEVEL':'1'}.items():
         build_env.setdefault(key,value)
+    build_env.setdefault('RUSTFLAGS', '-C target-cpu=generic')
     subprocess.run([cargo, 'build', '--release', '--bin', 'ai_bridge'], cwd=REPO, check=True, env=build_env)
     default = MAP_DIR / 'map1.txt'
     if not default.exists():
@@ -476,11 +477,47 @@ def _remove_track_checkpoints(code):
     return clean, tuple(tuple(landmarks[n]) for n in sorted(landmarks))
 
 
-class RoadGuide:
-    """Optional centerline in world metres for a section of the matching track."""
+class PaceGuide:
+    """Optional braking speeds and a lookahead line for a known track section."""
 
     def __init__(self, points):
         self.segments = []
+        self.length = 0.0
+        for (x, y, z, speed), (nx, ny, nz, next_speed) in zip(points, points[1:]):
+            length = math.hypot(nx - x, nz - z)
+            if not length:
+                raise ValueError("Consecutive pace points must differ horizontally")
+            self.segments.append((self.length, length, x, y, z, (nx-x)/length, (nz-z)/length,
+                                  (ny-y)/length, speed, (next_speed-speed)/length))
+            self.length += length
+
+    def sample(self, position, speed):
+        x, y, z = position
+        nearest = None
+        for at, length, sx, sy, sz, dx, dz, dy, limit, slope in self.segments:
+            offset = _clamp((x-sx)*dx + (z-sz)*dz, 0.0, length)
+            distance = math.dist(position, (sx+dx*offset, sy+dy*offset, sz+dz*offset))
+            if nearest is None or distance < nearest[0]:
+                nearest = distance, at+offset, limit+slope*offset
+        distance, station, limit = nearest
+        if distance > 9.0 or not 0.01 <= station <= self.length-0.01:
+            return None, None
+        lookahead = _clamp(3.0 + speed*42.0, 4.0, 17.0)
+        aim = min(self.length, station+lookahead)
+        for at, length, sx, _, sz, dx, dz, _, _, _ in self.segments:
+            if aim <= at+length+1e-6:
+                ahead = aim-at
+                heading = math.degrees(math.atan2(sx+dx*ahead-x, z-sz-dz*ahead)) % 360.0
+                return heading, limit / MAX_SPEED_KMH
+        return None, None
+
+
+class RoadGuide:
+    """Optional centerline in world metres for a section of the matching track."""
+
+    def __init__(self, points, pace=None):
+        self.segments = []
+        self.pace = pace
         travelled = 0.0
         for (x, y, z), (nx, ny, nz) in zip(points, points[1:]):
             length = math.hypot(nx - x, nz - z)
@@ -500,10 +537,14 @@ class RoadGuide:
             data = json.loads(path.read_text(encoding="utf-8"))
             if data["track_sha256"] != hashlib.sha256(map_file.read_bytes().strip()).hexdigest():
                 raise ValueError("guide matches a different version of this track")
-            points = [tuple(float(n) for n in row) for row in data["points"]]
-            if len(points) < 2 or any(len(p) != 3 or not all(map(math.isfinite, p)) for p in points):
+            points = [tuple(float(n) for n in row) for row in data.get("points", [])]
+            pace = [tuple(float(n) for n in row) for row in data.get("pace_points", [])]
+            if points and (len(points) < 2 or any(len(p) != 3 or not all(map(math.isfinite, p)) for p in points)):
                 raise ValueError("expected at least two finite XYZ points")
-            return cls(points)
+            if pace and (len(pace) < 2 or any(len(p) != 4 or not all(map(math.isfinite, p))
+                                            or not 0 < p[3] <= MAX_SPEED_KMH for p in pace)):
+                raise ValueError("expected at least two XYZ points with positive speeds in km/h")
+            return cls(points, PaceGuide(pace) if pace else None)
         except (OSError, TypeError, KeyError, ValueError, OverflowError) as exc:
             print(f"Ignoring {path.name}: {exc}", file=sys.stderr, flush=True)
             return None
@@ -1220,8 +1261,10 @@ class DrivingEnvironment:
         with self.lock:
             c = self.cars[name]
             road = self.road_guide.sample(c.position, c.angle) if self.road_guide else (None, None, 0.0)
+            pace = self.road_guide.pace if self.road_guide else None
+            aim, speed_limit = pace.sample(c.position, c.speed) if pace else (None, None)
             return dict(road_heading_error=road[0], road_offset=road[1], road_guidance=road[2],
-                        raycast1=c.rays[0], raycast2=c.rays[1], raycast3=c.rays[2], speed=c.speed,
+                        road_target_angle=aim, road_speed_limit=speed_limit, raycast1=c.rays[0], raycast2=c.rays[1], raycast3=c.rays[2], speed=c.speed,
                         angle=c.angle, crashed=c.crashed, lap=c.laps, elapsed=c.elapsed, progress=c.progress,
                         best_lap_time=c.best_lap_time if c.best_lap_time is not None else 1,
                         finished=c.finished, termination_reason=c.termination_reason or None,

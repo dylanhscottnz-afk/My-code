@@ -113,6 +113,7 @@ lr = 0.08
 Clone_Per_Run = 10
 Top_Parents = 4
 Road_Assist = 0.65
+Pace_Assist = 0.8
 Road_Input_Blend = 0.25
 Reference_Start_Heading = 270.0
 TRAIN = True
@@ -190,8 +191,11 @@ def Get_Outputs(Weights, Raycast1, Raycast2, Raycast3, Speed, Angle, Road=None, 
     Raycast1 = min(Raycast1 / 400, 1)
     Raycast2 = min(Raycast2 / 400, 1)
     Raycast3 = min(Raycast3 / 400, 1)
-    Relative_Angle = Angle if StartAngle is None else (Angle - StartAngle + Reference_Start_Heading) % 360
-    Normalised_Angle = (Relative_Angle / 180) - 1
+    if StartAngle is None:
+        Normalised_Angle = (Angle / 180) - 1
+    else:
+        Normalised_Angle = (Reference_Start_Heading / 180 - 1
+                            + math.sin(math.radians(Angle - StartAngle)) / math.pi)
     if Road is not None:
         Normalised_Angle += Road_Input_Blend * Guidance * (max(-1, min(1, Road / 45)) - Normalised_Angle)
 
@@ -266,7 +270,7 @@ def Create_Clones(Parents, Num_Clones):
 def Rank_Result(Progress):
     if Progress["finished"]:
         return (1, -Progress["fastest_lap_time"], Progress["average_speed"])
-    return (0, Progress["checkpoint"], Progress["forward_progress"], Progress["average_speed"])
+    return (0, Progress["forward_progress"], Progress["average_speed"])
 
 
 def Start_Race(Clones, RaceTime):
@@ -301,6 +305,11 @@ def Start_Race(Clones, RaceTime):
                 guidance,
                 start_heading,
             )
+            aim = Info.get("road_target_angle")
+            if Pace_Assist and aim is not None:
+                turn = (aim - Angle + 180) % 360 - 180
+                Angle = (Angle + Pace_Assist * turn) % 360
+                Speed = min(Speed, Info["road_speed_limit"])
             Change_Value(Car, Speed, Angle)
         if not alive:
             break
@@ -321,20 +330,21 @@ def Start_Race(Clones, RaceTime):
 
 
 def Rank_Across_Maps(Clones, Results):
-    finish_counts = dict.fromkeys(Clones, 0)
-    rank_points = {car: [] for car in Clones}
+    finishes = dict.fromkeys(Clones, 0)
+    scores = {car: [] for car in Clones}
     for result in Results:
-        order = sorted(Clones, key=lambda car: Rank_Result(result[car]), reverse=True)
-        rank_groups = {}
-        for index, car in enumerate(order):
-            finish_counts[car] += int(result[car]["finished"])
-            rank_groups.setdefault(Rank_Result(result[car]), []).append((index, car))
-        for group in rank_groups.values():
-            points = len(order) - 1 - sum(index for index, _ in group) / len(group)
-            for _, car in group:
-                rank_points[car].append(points)
-    return sorted(Clones, key=lambda car: (finish_counts[car], sum(rank_points[car]),
-                                          min(rank_points[car])), reverse=True)
+        best = max(1.0, max(row["forward_progress"] for row in result.values()))
+        best_time = min((row["fastest_lap_time"] for row in result.values() if row["finished"]),
+                        default=None)
+        for car, row in result.items():
+            if row["finished"]:
+                finishes[car] += 1
+                score = best_time / max(0.001, row["fastest_lap_time"])
+            else:
+                score = max(0.0, row["forward_progress"]) / best
+            scores[car].append(score)
+    return sorted(Clones, key=lambda car: (finishes[car], sum(scores[car]), min(scores[car])),
+                  reverse=True)
 
 
 def Train(Repeats):
