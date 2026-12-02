@@ -116,6 +116,8 @@ Road_Assist = 0.65
 Pace_Assist = 0.8
 Road_Input_Blend = 0.25
 Reference_Start_Heading = 270.0
+Speed_Reward = 0.12
+Plateau_Generations = 4
 TRAIN = True
 TrainWithPreData = True
 MaxTime = Env.FIRST_LAP_DEADLINE
@@ -160,10 +162,10 @@ def Weight_Slots(Weights):
             yield Weights, f"{layer}_{key}"
 
 
-def Edit_Weights(Weights, Explore=False):
+def Edit_Weights(Weights, Explore=False, Boost=1):
     Weights = copy.deepcopy(Weights)
     slots = list(Weight_Slots(Weights))
-    count, scale = (18, lr * 3) if Explore else (7, lr)
+    count, scale = (min(30, 18 + 6*(Boost-1)), lr * 3 * Boost) if Explore else (7, lr)
     for group, key in random.sample(slots, count):
         group[key] += random.uniform(-scale, scale)
     return Weights
@@ -256,13 +258,17 @@ def Get_Outputs(Weights, Raycast1, Raycast2, Raycast3, Speed, Angle, Road=None, 
     return Speed_Ans, Angle_Ans
 
 
-def Create_Clones(Parents, Num_Clones):
+def Create_Clones(Parents, Num_Clones, Boost=1):
     clones = {}
+    elite = min(len(Parents), max(1, Num_Clones-1))
+    if Boost > 1:
+        elite = min(elite, 2)
     for i in range(Num_Clones):
-        if i < len(Parents):
+        if i < elite:
             weights = copy.deepcopy(Parents[i])
         else:
-            weights = Edit_Weights(random.choice(Parents), Explore=(i % 5 == 0))
+            exploratory = (i-elite) % (2 if Boost > 1 else 4) == 0
+            weights = Edit_Weights(random.choice(Parents), Explore=exploratory, Boost=Boost)
         clones[f"Clone{i+1}"] = weights
     return clones
 
@@ -341,10 +347,28 @@ def Rank_Across_Maps(Clones, Results):
                 finishes[car] += 1
                 score = best_time / max(0.001, row["fastest_lap_time"])
             else:
-                score = max(0.0, row["forward_progress"]) / best
+                progress = max(0.0, row["forward_progress"])
+                coverage = progress / best
+                seconds = max(0.001, row["elapsed"])
+                useful_kmh = 3.6 * progress / (Env.PIXELS_PER_METRE * seconds)
+                speed_ratio = min(1.0, useful_kmh / Env.MAX_SPEED_KMH)
+                # Only closely matched distances compete on speed. A short, fast
+                # crash cannot beat the car that actually gets through the corner.
+                speed_bonus = Speed_Reward * speed_ratio**2 if coverage >= 0.96 else 0.0
+                score = coverage + speed_bonus
             scores[car].append(score)
     return sorted(Clones, key=lambda car: (finishes[car], sum(scores[car]), min(scores[car])),
                   reverse=True)
+
+
+def Update_Progress_Record(previous, result):
+    laps = [row["fastest_lap_time"] for row in result.values() if row["finished"]]
+    current = (1, -min(laps)) if laps else (0, max(row["forward_progress"] for row in result.values()))
+    tolerance = 0.05 if current[0] else Env.PIXELS_PER_METRE
+    if (previous is None or current[0] > previous[0]
+            or (current[0] == previous[0] and current[1] > previous[1] + tolerance)):
+        return current, True
+    return previous, False
 
 
 def Train(Repeats):
@@ -358,21 +382,33 @@ def Train(Repeats):
     if not maps:
         raise FileNotFoundError("No maps found. Run 2D_Driving_Environment.py --setup or add a track to PolyTrack_Maps.")
     rotation = " → ".join(map(str, maps))
+    records, stalled = {}, dict.fromkeys(maps, 0)
     print(f"{'Resuming saved weights' if saved is not None else 'Starting with fresh weights'} | {Repeats} generations | Each generation runs all maps: {rotation}", flush=True)
     Start_GUI(False)
     try:
         for generation in range(1, Repeats + 1):
-            clones = Create_Clones(parents, Clone_Per_Run)
+            boost = min(3, 1 + max(stalled.values()) // Plateau_Generations)
+            if boost > 1:
+                print(f"Progress stalled on at least one map: exploring {boost}× wider mutations.", flush=True)
+            clones = Create_Clones(parents, Clone_Per_Run, Boost=boost)
             results = []
             start = (generation - 1) % len(maps)
             for map_number in maps[start:] + maps[:start]:
                 print(f"Generation {generation}/{Repeats} | Map {map_number}", flush=True)
                 Set_Map(map_number)
-                results.append(Start_Race(clones, race_steps))
+                result = Start_Race(clones, race_steps)
+                results.append(result)
+                records[map_number], improved = Update_Progress_Record(records.get(map_number), result)
+                stalled[map_number] = 0 if improved else stalled[map_number]+1
                 Reset()
             order = Rank_Across_Maps(clones, results)
             print(f"Generation winner: {order[0]} across {len(maps)} map(s)", flush=True)
-            parents = [clones[car] for car in order[:Top_Parents]]
+            parents = []
+            for car in order:
+                if clones[car] not in parents:
+                    parents.append(clones[car])
+                if len(parents) == Top_Parents:
+                    break
             Main_Weights = parents[0]
             Write_File_Contents(file, Main_Weights)
         Test_Model(Main_Weights)

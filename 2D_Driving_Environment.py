@@ -515,9 +515,10 @@ class PaceGuide:
 class RoadGuide:
     """Optional centerline in world metres for a section of the matching track."""
 
-    def __init__(self, points, pace=None):
+    def __init__(self, points, pace=None, extra_progress=None):
         self.segments = []
         self.pace = pace
+        self.extra_progress = extra_progress
         travelled = 0.0
         for (x, y, z), (nx, ny, nz) in zip(points, points[1:]):
             length = math.hypot(nx - x, nz - z)
@@ -544,7 +545,17 @@ class RoadGuide:
             if pace and (len(pace) < 2 or any(len(p) != 4 or not all(map(math.isfinite, p))
                                             or not 0 < p[3] <= MAX_SPEED_KMH for p in pace)):
                 raise ValueError("expected at least two XYZ points with positive speeds in km/h")
-            return cls(points, PaceGuide(pace) if pace else None)
+            extra = None
+            if "progress_detour" in data:
+                section = data["progress_detour"]
+                after = section["after_landmarks"]
+                detour = [tuple(float(n) for n in row) for row in section["points"]]
+                if type(after) is not int or after < 0 or not detour or any(
+                    len(p) != 4 or not all(map(math.isfinite, p)) or not 0 < p[3] <= 30 for p in detour
+                ):
+                    raise ValueError("expected a landmark index and finite XYZ points with positive radii")
+                extra = after, tuple(((p[:3], p[3]),) for p in detour)
+            return cls(points, PaceGuide(pace) if pace else None, extra)
         except (OSError, TypeError, KeyError, ValueError, OverflowError) as exc:
             print(f"Ignoring {path.name}: {exc}", file=sys.stderr, flush=True)
             return None
@@ -1194,6 +1205,10 @@ class DrivingEnvironment:
         self.bridge, self.geometry = bridge, geometry
         self.road_guide = RoadGuide.load(map_file)
         self.progress_landmarks = landmarks
+        if self.road_guide and self.road_guide.extra_progress:
+            after, detour = self.road_guide.extra_progress
+            if after <= len(landmarks):
+                self.progress_landmarks = landmarks[:after] + detour + landmarks[after:]
         self._bridge_map_key = key
         self.tick_fraction = 0.0
 
