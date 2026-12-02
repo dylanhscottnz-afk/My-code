@@ -13,10 +13,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import struct
+import tempfile
 import sys
 import threading
 import time
 import urllib.request
+import zlib
 from dataclasses import dataclass, field
 
 ROOT = Path(__file__).resolve().parent
@@ -348,6 +351,131 @@ class TrackGeometry:
         return np.clip(np.minimum(wall,edge)*RAY_PIXELS_PER_METRE, 0, 400).reshape(-1,3).tolist()
 
 
+_TRACK_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+_TRACK_DIGITS = {c: i for i, c in enumerate(_TRACK_ALPHABET)}
+_CHECKPOINT_ROADS = {52: (0,), 65: (8, 9), 75: (25,), 77: (25, 25)}
+_START_BLOCKS = {5, 91, 92, 93}
+# Local +X in world block coordinates, by face and quarter-turn.
+_BLOCK_RIGHT = (
+    ((1, 0, 0), (0, 0, -1), (-1, 0, 0), (0, 0, 1)),
+    ((-1, 0, 0), (0, 0, 1), (1, 0, 0), (0, 0, -1)),
+    ((0, -1, 0), (0, 0, -1), (0, 1, 0), (0, 0, 1)),
+    ((0, 1, 0), (0, 0, 1), (0, -1, 0), (0, 0, -1)),
+    ((1, 0, 0), (0, 1, 0), (-1, 0, 0), (0, -1, 0)),
+    ((1, 0, 0), (0, 1, 0), (-1, 0, 0), (0, -1, 0)),
+)
+
+
+def _track_encode(data):
+    result = []
+    value = count = 0
+    for b in data:
+        value |= b << count
+        count += 8
+        while count >= 6:
+            n = value & 63
+            width = 5 if n & 30 == 30 else 6
+            result.append(_TRACK_ALPHABET[n & ((1 << width) - 1)])
+            value >>= width
+            count -= width
+    if count:
+        result.append(_TRACK_ALPHABET[value])
+    return ''.join(result)
+
+
+def _track_decode(code):
+    result = bytearray()
+    value = count = 0
+    for c in code:
+        n = _TRACK_DIGITS[c]
+        value |= n << count
+        count += 5 if n & 30 == 30 else 6
+        if count >= 8:
+            result.append(value & 255)
+            value >>= 8
+            count -= 8
+    return result
+
+
+def _track_inflate(data):
+    decoder = zlib.decompressobj()
+    result = decoder.decompress(data, 16 * 1024 * 1024)
+    if not decoder.eof:
+        raise ValueError('Track is truncated or exceeds 16 MiB')
+    return result
+
+
+def _remove_track_checkpoints(code):
+    """Replace gates with matching road tiles, keeping only private scoring landmarks."""
+    code = ''.join(code.split())
+    legacy = code.startswith('PolyTrack14')
+    if not legacy and not code.startswith('PolyTrack2'):
+        raise ValueError('Use a PolyTrack 0.6.x export code.')
+    packed = _track_inflate(_track_decode(code[code.index('4p', 10):])).decode('ascii')
+    raw = _track_inflate(_track_decode(packed))
+    metadata_end = 2 + raw[0] + raw[1 + raw[0]]
+    if not legacy:
+        flag = raw[metadata_end]
+        if flag not in (0, 1):
+            raise ValueError('Invalid track metadata')
+        metadata_end += 1 + 4 * flag
+    track = raw[metadata_end:]
+    if len(track) < 15:
+        raise ValueError('Missing track tiles')
+    origin = struct.unpack_from('<iii', track, 2)
+    widths = tuple((track[14] >> bit) & 3 for bit in (0, 2, 4))
+    xyz_size = sum(widths)
+    coord_ends = (0, widths[0], sum(widths[:2]), xyz_size)
+    attr_size = 3 if legacy else 2
+    pieces, landmarks = {}, {}
+    pos = 15
+    while pos < len(track):
+        if pos + 5 > len(track):
+            raise ValueError('Truncated track tile group')
+        tile, count = struct.unpack_from('<BI', track, pos)
+        pos += 5
+        extra = 2 if tile in _CHECKPOINT_ROADS else 4 if tile in _START_BLOCKS else 0
+        stride = xyz_size + attr_size + extra
+        if count > (len(track) - pos) // stride:
+            raise ValueError('Truncated track tiles')
+        for _ in range(count):
+            coords = tuple(origin[i] + int.from_bytes(
+                track[pos + coord_ends[i]:pos + coord_ends[i+1]], 'little') for i in range(3))
+            attrs = track[pos + xyz_size:pos + stride]
+            pos += stride
+            if tile not in _CHECKPOINT_ROADS:
+                pieces.setdefault(tile, []).append((coords, attrs))
+                continue
+            rotation = attrs[0] if legacy else attrs[0] & 3
+            face = attrs[1] if legacy else attrs[0] >> 2 & 7
+            right = _BLOCK_RIGHT[face][rotation]
+            order = int.from_bytes(attrs[-2:], 'little')
+            roads = _CHECKPOINT_ROADS[tile]
+            for i, road in enumerate(roads):
+                location = tuple(x + 4*i*direction for x, direction in zip(coords, right))
+                pieces.setdefault(road, []).append((location, attrs[:attr_size]))
+            center = tuple(5*(x + (len(roads)-1)*2*direction) for x, direction in zip(coords, right))
+            landmarks.setdefault(order, []).append((center, 14.0 if len(roads) == 2 else 7.0))
+    if not landmarks and all(widths):
+        return code, ()
+    starts = tuple(min(p[i] for group in pieces.values() for p, _ in group) for i in range(3))
+    spans = tuple(max(p[i] - starts[i] for group in pieces.values() for p, _ in group) for i in range(3))
+    widths = tuple(max(1, (n.bit_length() + 7) // 8) for n in spans)
+    if any(n > 3 for n in widths):
+        raise ValueError('Track is too large after removing checkpoints')
+    rebuilt = bytearray(track[:2]) + struct.pack('<iii', *starts)
+    rebuilt.append(sum(n << (2 * i) for i, n in enumerate(widths)))
+    for tile, group in pieces.items():
+        rebuilt.extend(struct.pack('<BI', tile, len(group)))
+        for position, attrs in group:
+            for a, start, width in zip(position, starts, widths):
+                rebuilt.extend((a - start).to_bytes(width, 'little'))
+            rebuilt.extend(attrs)
+    inner = _track_encode(zlib.compress(raw[:metadata_end]+rebuilt, 9)).encode('ascii')
+    clean = code[:10] + _track_encode(zlib.compress(inner, 9))
+    return clean, tuple(tuple(landmarks[n]) for n in sorted(landmarks))
+
+
 class RoadGuide:
     """Optional centerline in world metres for a section of the matching track."""
 
@@ -420,12 +548,12 @@ class Car:
     best_lap_time: object = None
     crashed: bool = False
     timed_out: bool = False
+    termination_reason: str = ''
     finished: bool = False
     air: float = 0.0
-    checkpoint: int = 0
-    next_cp: list = field(default_factory=list)
+    landmark_index: int = 0
+    progress_target: tuple = ()
     segment_initial: float = 0.0
-    segment_best: float = 0.0
     passed_distance: float = 0.0
     last_frames: int = 0
 
@@ -938,6 +1066,7 @@ class DrivingEnvironment:
         self._bridge_map_key = None
         self._geometry_cache = OrderedDict()
         self.road_guide = None
+        self.progress_landmarks = ()
         self.cars = {}
         self._next_id = 1
         self._native_id = 1
@@ -974,14 +1103,28 @@ class DrivingEnvironment:
             return
         map_file, key = self._map_key(self.map_number)
         cached = self._geometry_cache.get((self.browser_mode, key))
-        if self.browser_mode:
-            if self.browser_session is None:
-                raise RuntimeError("Call Start_GUI(True) before selecting a map.")
-            if self.viewer is not None:self.viewer.status(f"Loading actual PolyTrack map {self.map_number}")
-            bridge = BrowserBridge(map_file, self.browser_session, cached[3] if cached else None)
-        else:
-            bridge = Bridge(map_file, include_geometry=cached is None)
         try:
+            original_code = ''.join(map_file.read_text(encoding='utf-8').split())
+            code, landmarks = _remove_track_checkpoints(original_code)
+        except (ValueError, KeyError, IndexError, struct.error, zlib.error) as exc:
+            raise RuntimeError(f'Could not prepare {map_file.name} for a checkpoint-free race: {exc}') from exc
+        with tempfile.TemporaryDirectory(prefix='polytrack-race-') as temp:
+            race_file = map_file
+            if code != original_code:
+                race_file = Path(temp) / map_file.name
+                race_file.write_text(code, encoding='ascii')
+            if self.browser_mode:
+                if self.browser_session is None:
+                    raise RuntimeError("Call Start_GUI(True) before selecting a map.")
+                if self.viewer is not None:self.viewer.status(f"Loading actual PolyTrack map {self.map_number}")
+                bridge = BrowserBridge(race_file, self.browser_session, cached[3] if cached else None)
+            else:
+                bridge = Bridge(race_file, include_geometry=cached is None)
+        try:
+            if bridge.meta.get('checkpoints', 0) or any(bridge.meta.get('checkpoint_positions', ())):
+                raise RuntimeError('Checkpoint-free track still contains a checkpoint detector')
+            if not bridge.meta.get('finish_positions'):
+                raise RuntimeError('Track has no finish line, or the bridge needs to be rebuilt with --setup')
             if cached:
                 geometry, self.forward_sign, self.start_rays, _ = cached
                 self._geometry_cache.move_to_end((self.browser_mode, key))
@@ -1009,6 +1152,7 @@ class DrivingEnvironment:
             raise
         self.bridge, self.geometry = bridge, geometry
         self.road_guide = RoadGuide.load(map_file)
+        self.progress_landmarks = landmarks
         self._bridge_map_key = key
         self.tick_fraction = 0.0
 
@@ -1060,9 +1204,7 @@ class DrivingEnvironment:
             c = Car(name, native, s['position'], s['quaternion'])
             c.angle = c.target_angle = self._yaw(c.quaternion)
             c.speed = _clamp(abs(s['speed_kmh']) / MAX_SPEED_KMH, 0, 1)
-            c.checkpoint = s['checkpoint']
-            c.next_cp = s['next']
-            c.segment_initial = math.dist(c.position, c.next_cp)
+            self._set_progress_target(c)
             c.last_frames = s['frames']
             if self.start_rays is None:
                 self.start_rays = self.geometry.sensors([c], self.forward_sign)[0]
@@ -1082,7 +1224,8 @@ class DrivingEnvironment:
                         raycast1=c.rays[0], raycast2=c.rays[1], raycast3=c.rays[2], speed=c.speed,
                         angle=c.angle, crashed=c.crashed, lap=c.laps, elapsed=c.elapsed, progress=c.progress,
                         best_lap_time=c.best_lap_time if c.best_lap_time is not None else 1,
-                        finished=c.finished, position=tuple(c.position), quaternion=tuple(c.quaternion))
+                        finished=c.finished, termination_reason=c.termination_reason or None,
+                        position=tuple(c.position), quaternion=tuple(c.quaternion))
 
     def send_info(self, name, speed, angle):
         speed, angle = float(speed), float(angle)
@@ -1101,30 +1244,39 @@ class DrivingEnvironment:
                     down=speed_error < -0.025 and c.speed > 0.04,
                     left=error < -2.0, right=error > 2.0)
 
+    def _set_progress_target(self, c):
+        if c.landmark_index < len(self.progress_landmarks):
+            candidates = (point for point, _ in self.progress_landmarks[c.landmark_index])
+        else:
+            candidates = self.bridge.meta['finish_positions']
+        c.progress_target = min(candidates, key=lambda p: math.dist(c.position, p))
+        c.segment_initial = math.dist(c.position, c.progress_target)
+
     def _accept(self, c, s, seconds):
-        if not all(math.isfinite(x) for x in s['position'] + s['quaternion'] + [s['speed_kmh']]):
-            c.crashed = True
+        if not all(math.isfinite(x) for x in (*s['position'], *s['quaternion'], s['speed_kmh'])):
+            c.crashed, c.termination_reason = True, 'invalid_physics'
             return
         c.elapsed += seconds
         delta = math.dist(c.position, s['position'])
-        if delta < 40:
-            c.distance += delta * PIXELS_PER_METRE
-        else:
-            c.crashed = True
+        if delta >= 40 or s['frames'] < c.last_frames:
+            c.crashed, c.termination_reason = True, 'unexpected_reset'
+            return
+        c.distance += delta * PIXELS_PER_METRE
+        c.last_frames = s['frames']
         c.position = s['position']
         c.quaternion = s['quaternion']
         c.angle = self._yaw(c.quaternion, c.angle)
         c.speed = _clamp(abs(s['speed_kmh']) / MAX_SPEED_KMH, 0, 1)
-        if s['checkpoint'] > c.checkpoint:
-            c.passed_distance += max(0, c.segment_initial)
-            c.segment_initial = math.dist(c.position, s['next'])
-            c.segment_best = 0.0
-            c.checkpoint = s['checkpoint']
-            c.next_cp = s['next']
-        remaining = math.dist(c.position, c.next_cp)
+        remaining = math.dist(c.position, c.progress_target)
         segment = _clamp(c.segment_initial - remaining, -10.0, c.segment_initial)
+        if c.landmark_index < len(self.progress_landmarks):
+            group = self.progress_landmarks[c.landmark_index]
+            if any(math.dist(c.position, point) <= radius for point, radius in group):
+                c.passed_distance += max(0.0, segment)
+                c.landmark_index += 1
+                self._set_progress_target(c)
+                segment = 0.0
         c.progress = (c.passed_distance + segment) * PIXELS_PER_METRE
-        c.segment_best = max(c.segment_best, segment)
         if s['airborne_ticks'] >= round(seconds * 1000):
             c.air += seconds
         else:
@@ -1133,16 +1285,21 @@ class DrivingEnvironment:
             c.finished = True
             c.laps = 1
             c.best_lap_time = max(0.001, s['finished'] / 1000.0)
-            c.crashed = True
+            c.crashed, c.termination_reason = True, 'finished'
             return
-        if s['impulse'] > COLLISION_LIMIT or c.position[1] < self.geometry.minimum[1] - 15:
-            c.crashed = True
+        if s['impulse'] > COLLISION_LIMIT:
+            c.crashed, c.termination_reason = True, 'collision'
+        elif c.position[1] < self.geometry.minimum[1] - 15:
+            c.crashed, c.termination_reason = True, 'fell_off'
         elif (self.max_car_time is not None and c.elapsed >= self.max_car_time) or c.elapsed >= MAX_RUN_TIME:
             c.timed_out = True
-            c.crashed = True
+            c.crashed, c.termination_reason = True, 'timeout'
 
     def update(self, dt=DT):
-        dt = _clamp(float(dt), 0.0, 0.1)
+        dt = float(dt)
+        if not math.isfinite(dt):
+            raise ValueError('Non-finite time step')
+        dt = _clamp(dt, 0.0, 0.1)
         self._events()
         now = time.perf_counter()
         if self.last_update:
@@ -1167,8 +1324,6 @@ class DrivingEnvironment:
                 if self.browser_mode:
                     actual_ticks=state.get('ticks',0)
                     if not actual_ticks:continue
-                    if c.elapsed==0 and state['checkpoint']!=c.checkpoint:
-                        c.checkpoint=state['checkpoint'];c.next_cp=state['next'];c.segment_initial=math.dist(c.position,c.next_cp)
                     self._accept(c,state,actual_ticks/1000)
                 else:
                     self._accept(c,state,ticks/1000)
@@ -1187,9 +1342,10 @@ class DrivingEnvironment:
             fastest = 30000 / max(1.0, c.best_lap_time) if c.best_lap_time is not None else 0.0
             penalty = 10000.0 if c.timed_out else 0.0
             total = progress_reward * 3 + speed_bonus * 3 + c.laps * 5000 + fastest * 3 - penalty
-            return dict(distance_reward=round(progress_reward, 2), average_speed=average, speed_bonus=round(speed_bonus, 2),
-                        crash_penalty=0.0, timeout_penalty=penalty, lap_bonus=c.laps * 1000.0,
-                        fastest_lap_bonus=round(fastest, 2), time_penalty=0.0, total=round(total, 2))
+            return dict(distance_reward=round(progress_reward * 3, 2), average_speed=average,
+                        speed_bonus=round(speed_bonus * 3, 2), crash_penalty=0.0,
+                        timeout_penalty=penalty, lap_bonus=c.laps * 5000.0,
+                        fastest_lap_bonus=round(fastest * 3, 2), time_penalty=0.0, total=round(total, 2))
 
     def check_progress(self, name):
         with self.lock:
@@ -1197,8 +1353,9 @@ class DrivingEnvironment:
             r = self.get_rewards(name)
             return dict(crashed=c.crashed, distance=round(c.distance, 2), forward_progress=round(c.progress, 2),
                         fastest_lap_time=c.best_lap_time if c.best_lap_time is not None else 1,
-                        laps=c.laps, checkpoint=c.checkpoint, average_speed=r['average_speed'], elapsed=round(c.elapsed, 2),
-                        reward=r['total'], timed_out=c.timed_out, finished=c.finished)
+                        laps=c.laps, checkpoint=0, average_speed=r['average_speed'], elapsed=round(c.elapsed, 2),
+                        reward=r['total'], timed_out=c.timed_out, finished=c.finished,
+                        termination_reason=c.termination_reason or None)
 
     def get_results(self, name):
         with self.lock:
@@ -1206,7 +1363,8 @@ class DrivingEnvironment:
             return dict(car_id=name, crashed=c.crashed, distance_travelled=round(c.distance, 2),
                         forward_progress=round(c.progress, 2), lap_count=c.laps, best_lap_time=c.best_lap_time,
                         average_speed=c.distance / c.elapsed if c.elapsed else 0.0, elapsed=round(c.elapsed, 2),
-                        reward=self.get_rewards(name), timed_out=c.timed_out, finished=c.finished)
+                        reward=self.get_rewards(name), timed_out=c.timed_out, finished=c.finished,
+                        termination_reason=c.termination_reason or None)
 
     def reset(self):
         with self.lock:
@@ -1225,6 +1383,7 @@ class DrivingEnvironment:
         if self.bridge:
             self.bridge.close()
         self.bridge = self.geometry = self._bridge_map_key = self.road_guide = None
+        self.progress_landmarks = ()
 
     def shutdown(self):
         with self.lock:
@@ -1345,6 +1504,12 @@ def Smoke_Test():
     assert math.dist(start['position'],end['position']) > 0.1, 'Car did not move'
     assert all(0 <= end[f'raycast{i}'] <= 400 for i in (1,2,3))
     assert Get_Info(a)['position'] != Get_Info(b)['position'], 'Controls did not separate cars'
+    assert Check_Progress(a)['checkpoint'] == 0, 'Checkpoint gameplay is still enabled'
+    Reset()
+    retry = Spawn_Car('FreshStart')
+    fresh = Get_Info(retry)
+    assert math.dist(start['position'], fresh['position']) < 0.001, 'New attempt did not start at the start line'
+    assert not fresh['crashed'] and fresh['elapsed'] == fresh['progress'] == 0
     Reset()
     print(('Browser PolyTrack' if _env.browser_mode else 'PolySim') + ' smoke test passed.')
 
