@@ -98,12 +98,12 @@ def Set_Map(Map_Number):
     return Env.Set_Map(Map_Number)
 
 
-epochs = 25
+epochs = 30
 lr = 0.05
-Clone_Per_Run = 50
+Clone_Per_Run = 10
 TRAIN = True
 TrainWithPreData = True
-
+MaxTime = 60
 Training_Clones = {}
 Car_Info = {}
 
@@ -280,7 +280,7 @@ def Train(Repeats):
     for i in range(Repeats):
         Map = (Map % 5) + 1
         Set_Map(Map)
-        Main_Weights = Start_Race(Main_Weights, Clone_Per_Run, 900)
+        Main_Weights = Start_Race(Main_Weights, Clone_Per_Run, MaxTime*30)
         Reset()
     Close_GUI()
     Write_File_Contents(Find_File(), Main_Weights)
@@ -289,7 +289,7 @@ def Train(Repeats):
 def Test_Model():
     Start_GUI()
     Set_Map(5)
-    Start_Race(Main_Weights, 1, 900)
+    Start_Race(Main_Weights, 1, MaxTime*30)
     Reset()
     Close_GUI()
 
