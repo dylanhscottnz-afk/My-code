@@ -110,7 +110,7 @@ def Set_Map(Map_Number):
 
 epochs = 20
 lr = 0.08
-Clone_Per_Run = 20
+Clone_Per_Run = 10
 Top_Parents = 4
 Road_Assist = 0.65
 Road_Input_Blend = 0.25
