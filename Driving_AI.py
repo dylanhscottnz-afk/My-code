@@ -114,6 +114,7 @@ Clone_Per_Run = 10
 Top_Parents = 4
 Road_Assist = 0.65
 Road_Input_Blend = 0.25
+Reference_Start_Heading = 270.0
 TRAIN = True
 TrainWithPreData = True
 MaxTime = Env.FIRST_LAP_DEADLINE
@@ -184,11 +185,13 @@ def Load_Weights():
 Main_Weights = None
 
 
-def Get_Outputs(Weights, Raycast1, Raycast2, Raycast3, Speed, Angle, Road=None, Guidance=0.0):
+def Get_Outputs(Weights, Raycast1, Raycast2, Raycast3, Speed, Angle, Road=None, Guidance=0.0,
+                StartAngle=None):
     Raycast1 = min(Raycast1 / 400, 1)
     Raycast2 = min(Raycast2 / 400, 1)
     Raycast3 = min(Raycast3 / 400, 1)
-    Normalised_Angle = (Angle / 180) - 1
+    Relative_Angle = Angle if StartAngle is None else (Angle - StartAngle + Reference_Start_Heading) % 360
+    Normalised_Angle = (Relative_Angle / 180) - 1
     if Road is not None:
         Normalised_Angle += Road_Input_Blend * Guidance * (max(-1, min(1, Road / 45)) - Normalised_Angle)
 
@@ -250,12 +253,14 @@ def Get_Outputs(Weights, Raycast1, Raycast2, Raycast3, Speed, Angle, Road=None, 
 
 
 def Create_Clones(Parents, Num_Clones):
+    clones = {}
     for i in range(Num_Clones):
         if i < len(Parents):
             weights = copy.deepcopy(Parents[i])
         else:
             weights = Edit_Weights(random.choice(Parents), Explore=(i % 5 == 0))
-        Training_Clones[f"Clone{i+1}"] = weights
+        clones[f"Clone{i+1}"] = weights
+    return clones
 
 
 def Rank_Result(Progress):
@@ -264,16 +269,14 @@ def Rank_Result(Progress):
     return (0, Progress["checkpoint"], Progress["forward_progress"], Progress["average_speed"])
 
 
-def Start_Race(Parents, Amount, RaceTime):
+def Start_Race(Clones, RaceTime):
     global Training_Clones, Car_Info
-    Training_Clones = {}
+    Training_Clones = Clones
     Car_Info = {}
-    Create_Clones(Parents, Amount)
-
-    active = []
-    for Car in Training_Clones:
+    active = list(Clones)
+    for Car in active:
         Spawn_Car(Car)
-        active.append(Car)
+    start_heading = Get_Info(active[0])["angle"]
 
     for _ in range(RaceTime):
         alive = []
@@ -296,6 +299,7 @@ def Start_Race(Parents, Amount, RaceTime):
                 Info["angle"],
                 road,
                 guidance,
+                start_heading,
             )
             Change_Value(Car, Speed, Angle)
         if not alive:
@@ -309,11 +313,28 @@ def Start_Race(Parents, Amount, RaceTime):
     winner = order[0]
     result = Car_Info[winner]
     outcome = "finished" if result["finished"] else "timed out" if result["timed_out"] else "crashed" if result["crashed"] else "time limit"
-    print(f"Winner: {winner} | {outcome} | checkpoint index {result['checkpoint']} | "
+    print(f"Map leader: {winner} | {outcome} | checkpoint index {result['checkpoint']} | "
           f"{result['forward_progress'] / Env.PIXELS_PER_METRE:.1f} m progress | "
           f"{result['average_speed'] * 3.6 / Env.PIXELS_PER_METRE:.1f} km/h average | "
           f"{result['elapsed']:.2f} s", flush=True)
-    return [Training_Clones[Car] for Car in order[:Top_Parents]]
+    return Car_Info
+
+
+def Rank_Across_Maps(Clones, Results):
+    finish_counts = dict.fromkeys(Clones, 0)
+    rank_points = {car: [] for car in Clones}
+    for result in Results:
+        order = sorted(Clones, key=lambda car: Rank_Result(result[car]), reverse=True)
+        rank_groups = {}
+        for index, car in enumerate(order):
+            finish_counts[car] += int(result[car]["finished"])
+            rank_groups.setdefault(Rank_Result(result[car]), []).append((index, car))
+        for group in rank_groups.values():
+            points = len(order) - 1 - sum(index for index, _ in group) / len(group)
+            for _, car in group:
+                rank_points[car].append(points)
+    return sorted(Clones, key=lambda car: (finish_counts[car], sum(rank_points[car]),
+                                          min(rank_points[car])), reverse=True)
 
 
 def Train(Repeats):
@@ -327,17 +348,23 @@ def Train(Repeats):
     if not maps:
         raise FileNotFoundError("No maps found. Run 2D_Driving_Environment.py --setup or add a track to PolyTrack_Maps.")
     rotation = " → ".join(map(str, maps))
-    print(f"{'Resuming saved weights' if saved is not None else 'Starting with fresh weights'} | {Repeats} generations | Map rotation: {rotation}", flush=True)
+    print(f"{'Resuming saved weights' if saved is not None else 'Starting with fresh weights'} | {Repeats} generations | Each generation runs all maps: {rotation}", flush=True)
     Start_GUI(False)
     try:
         for generation in range(1, Repeats + 1):
-            map_number = maps[(generation - 1) % len(maps)]
-            print(f"Generation {generation}/{Repeats} | Map {map_number}", flush=True)
-            Set_Map(map_number)
-            parents = Start_Race(parents, Clone_Per_Run, race_steps)
+            clones = Create_Clones(parents, Clone_Per_Run)
+            results = []
+            start = (generation - 1) % len(maps)
+            for map_number in maps[start:] + maps[:start]:
+                print(f"Generation {generation}/{Repeats} | Map {map_number}", flush=True)
+                Set_Map(map_number)
+                results.append(Start_Race(clones, race_steps))
+                Reset()
+            order = Rank_Across_Maps(clones, results)
+            print(f"Generation winner: {order[0]} across {len(maps)} map(s)", flush=True)
+            parents = [clones[car] for car in order[:Top_Parents]]
             Main_Weights = parents[0]
             Write_File_Contents(file, Main_Weights)
-            Reset()
         Test_Model(Main_Weights)
     finally:
         Close_GUI()
@@ -356,7 +383,7 @@ def Test_Model(Weights=None):
     try:
         print(f"Evaluation only | Map {Test_Map} | No mutations or weight saves", flush=True)
         Set_Map(Test_Map)
-        Start_Race([Weights], 1, math.ceil(MaxTime / Env.DT))
+        Start_Race({"Clone1": Weights}, math.ceil(MaxTime / Env.DT))
     finally:
         Reset()
         Close_GUI()
