@@ -82,8 +82,8 @@ def Reset():
     return Env.Reset()
 
 
-def Start_GUI():
-    return Env.Start_GUI()
+def Start_GUI(UseBrowser=False):
+    return Env.Start_GUI(UseBrowser)
 
 
 def Render():
@@ -98,11 +98,11 @@ def Set_Map(Map_Number):
     return Env.Set_Map(Map_Number)
 
 
-epochs = 30
-lr = 0.05
-Clone_Per_Run = 10
+epochs = 40
+lr = 0.2
+Clone_Per_Run = 20
 TRAIN = True
-TrainWithPreData = True
+TrainWithPreData = False
 MaxTime = 60
 Training_Clones = {}
 Car_Info = {}
@@ -275,10 +275,10 @@ def Start_Race(Weight, Amount, RaceTime):
 
 def Train(Repeats):
     global Main_Weights
-    Start_GUI()
+    Start_GUI(False)
     Map = 0
     for i in range(Repeats):
-        Map = (Map % 5) + 1
+        Map = 1
         Set_Map(Map)
         Main_Weights = Start_Race(Main_Weights, Clone_Per_Run, MaxTime*30)
         Reset()
@@ -297,4 +297,4 @@ def Test_Model():
 
 
 
-Train(10)
+Train(epochs)
