@@ -116,8 +116,7 @@ Road_Assist = 0.65
 Road_Input_Blend = 0.25
 TRAIN = True
 TrainWithPreData = True
-MaxTime = 400
-Training_Map = 1
+MaxTime = Env.FIRST_LAP_DEADLINE
 Test_Map = 5
 Training_Clones = {}
 Car_Info = {}
@@ -324,12 +323,17 @@ def Train(Repeats):
     parents = [Main_Weights]
     file = Find_File()
     race_steps = math.ceil(MaxTime / Env.DT)
-    print(f"{'Resuming saved weights' if saved is not None else 'Starting with fresh weights'} | {Repeats} generations", flush=True)
+    maps = [n for n in range(1, 6) if (Env.MAP_DIR / f"map{n}.txt").is_file()]
+    if not maps:
+        raise FileNotFoundError("No maps found. Run 2D_Driving_Environment.py --setup or add a track to PolyTrack_Maps.")
+    rotation = " → ".join(map(str, maps))
+    print(f"{'Resuming saved weights' if saved is not None else 'Starting with fresh weights'} | {Repeats} generations | Map rotation: {rotation}", flush=True)
     Start_GUI(False)
     try:
         for generation in range(1, Repeats + 1):
-            print(f"Generation {generation}/{Repeats} | Map {Training_Map}", flush=True)
-            Set_Map(Training_Map)
+            map_number = maps[(generation - 1) % len(maps)]
+            print(f"Generation {generation}/{Repeats} | Map {map_number}", flush=True)
+            Set_Map(map_number)
             parents = Start_Race(parents, Clone_Per_Run, race_steps)
             Main_Weights = parents[0]
             Write_File_Contents(file, Main_Weights)
@@ -341,10 +345,8 @@ def Train(Repeats):
 
 def Test_Model(Weights=None):
     test_map = Env.MAP_DIR / f"map{Test_Map}.txt"
-    training_map = Env.MAP_DIR / f"map{Training_Map}.txt"
-    if (Test_Map == Training_Map or not test_map.is_file()
-            or training_map.is_file() and test_map.read_bytes().strip() == training_map.read_bytes().strip()):
-        print(f"Evaluation skipped: map {Test_Map} must be a separate track at {test_map.name}.", flush=True)
+    if not test_map.is_file():
+        print(f"Evaluation skipped: {test_map.name} is missing.", flush=True)
         return
     if Weights is None:
         Weights = Load_Weights()

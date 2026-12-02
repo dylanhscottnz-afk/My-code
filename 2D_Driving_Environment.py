@@ -35,7 +35,6 @@ RAY_PIXELS_PER_METRE = 400.0 / MAX_RAY_METRES
 FIRST_LAP_DEADLINE = 30.0
 MAX_CAR_TIME = FIRST_LAP_DEADLINE
 COLLISION_LIMIT = 300.0
-AIR_LIMIT = 2.0
 MAX_RUN_TIME = 120.0
 WIDTH, HEIGHT = 1040, 760
 
@@ -1136,7 +1135,7 @@ class DrivingEnvironment:
             c.best_lap_time = max(0.001, s['finished'] / 1000.0)
             c.crashed = True
             return
-        if s['impulse'] > COLLISION_LIMIT or c.air >= AIR_LIMIT or c.position[1] < self.geometry.minimum[1] - 15:
+        if s['impulse'] > COLLISION_LIMIT or c.position[1] < self.geometry.minimum[1] - 15:
             c.crashed = True
         elif (self.max_car_time is not None and c.elapsed >= self.max_car_time) or c.elapsed >= MAX_RUN_TIME:
             c.timed_out = True
