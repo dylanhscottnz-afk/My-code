@@ -120,7 +120,6 @@ Speed_Reward = 0.12
 Plateau_Generations = 4
 TRAIN = True
 TrainWithPreData = True
-MaxTime = Env.FIRST_LAP_DEADLINE
 Test_Map = 5
 Training_Clones = {}
 Car_Info = {}
@@ -279,7 +278,7 @@ def Rank_Result(Progress):
     return (0, Progress["forward_progress"], Progress["average_speed"])
 
 
-def Start_Race(Clones, RaceTime):
+def Start_Race(Clones):
     global Training_Clones, Car_Info
     Training_Clones = Clones
     Car_Info = {}
@@ -288,7 +287,7 @@ def Start_Race(Clones, RaceTime):
         Spawn_Car(Car)
     start_heading = Get_Info(active[0])["angle"]
 
-    for _ in range(RaceTime):
+    while active:
         alive = []
         for Car in active:
             Info = Get_Info(Car)
@@ -327,7 +326,7 @@ def Start_Race(Clones, RaceTime):
     order = sorted(Car_Info, key=lambda Car: Rank_Result(Car_Info[Car]), reverse=True)
     winner = order[0]
     result = Car_Info[winner]
-    outcome = "finished" if result["finished"] else "timed out" if result["timed_out"] else "crashed" if result["crashed"] else "time limit"
+    outcome = "finished" if result["finished"] else "crashed"
     print(f"Map leader: {winner} | {outcome} | checkpoint index {result['checkpoint']} | "
           f"{result['forward_progress'] / Env.PIXELS_PER_METRE:.1f} m progress | "
           f"{result['average_speed'] * 3.6 / Env.PIXELS_PER_METRE:.1f} km/h average | "
@@ -377,7 +376,6 @@ def Train(Repeats):
     Main_Weights = saved if saved is not None else Create_Random_Weights()
     parents = [Main_Weights]
     file = Find_File()
-    race_steps = math.ceil(MaxTime / Env.DT)
     maps = [n for n in range(1, 6) if (Env.MAP_DIR / f"map{n}.txt").is_file()]
     if not maps:
         raise FileNotFoundError("No maps found. Run 2D_Driving_Environment.py --setup or add a track to PolyTrack_Maps.")
@@ -396,7 +394,7 @@ def Train(Repeats):
             for map_number in maps[start:] + maps[:start]:
                 print(f"Generation {generation}/{Repeats} | Map {map_number}", flush=True)
                 Set_Map(map_number)
-                result = Start_Race(clones, race_steps)
+                result = Start_Race(clones)
                 results.append(result)
                 records[map_number], improved = Update_Progress_Record(records.get(map_number), result)
                 stalled[map_number] = 0 if improved else stalled[map_number]+1
@@ -429,7 +427,7 @@ def Test_Model(Weights=None):
     try:
         print(f"Evaluation only | Map {Test_Map} | No mutations or weight saves", flush=True)
         Set_Map(Test_Map)
-        Start_Race({"Clone1": Weights}, math.ceil(MaxTime / Env.DT))
+        Start_Race({"Clone1": Weights})
     finally:
         Reset()
         Close_GUI()

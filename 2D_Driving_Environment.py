@@ -35,10 +35,7 @@ MAX_SPEED_KMH = 200.0
 PIXELS_PER_METRE = 10.0
 MAX_RAY_METRES = 150.0
 RAY_PIXELS_PER_METRE = 400.0 / MAX_RAY_METRES
-FIRST_LAP_DEADLINE = 30.0
-MAX_CAR_TIME = FIRST_LAP_DEADLINE
 COLLISION_LIMIT = 300.0
-MAX_RUN_TIME = 120.0
 WIDTH, HEIGHT = 1040, 760
 
 RUST_GEOMETRY = r'''
@@ -599,7 +596,6 @@ class Car:
     laps: int = 0
     best_lap_time: object = None
     crashed: bool = False
-    timed_out: bool = False
     termination_reason: str = ''
     finished: bool = False
     air: float = 0.0
@@ -788,7 +784,7 @@ BROWSER_WORKER_STEP = r'''onmessage=(event)=>{
             if(!car || !car.hasStarted || !car.isPaused) throw Error('AI car not ready: '+c.native);
             const controls={up:!!c.up,down:!!c.down,left:!!c.left,right:!!c.right,reset:false};
             let final=null,ticks=0,impulse=0,airborne_ticks=0,trailing_air=0;
-            for(let j=0;j<req.ticks&&car.frames<Qa.maxFrames;j++){
+            for(let j=0;j<req.ticks;j++){
                 final=n(car,controls);
                 car.frames++;ticks++;
                 const view=new DataView(final),flags=view.getUint8(11);
@@ -1124,7 +1120,6 @@ class DrivingEnvironment:
         self._native_id = 1
         self.map_number = 1
         self.forward_sign = 1
-        self.max_car_time = MAX_CAR_TIME
         self.tick_fraction = 0.0
         self.window = None
         self.viewer = None
@@ -1349,9 +1344,6 @@ class DrivingEnvironment:
             c.crashed, c.termination_reason = True, 'collision'
         elif c.position[1] < self.geometry.minimum[1] - 15:
             c.crashed, c.termination_reason = True, 'fell_off'
-        elif (self.max_car_time is not None and c.elapsed >= self.max_car_time) or c.elapsed >= MAX_RUN_TIME:
-            c.timed_out = True
-            c.crashed, c.termination_reason = True, 'timeout'
 
     def update(self, dt=DT):
         dt = float(dt)
@@ -1398,11 +1390,10 @@ class DrivingEnvironment:
             ratio = _clamp(average / (MAX_SPEED_KMH / 3.6 * PIXELS_PER_METRE), 0, 1)
             speed_bonus = 5000 * ratio ** 2 * factor
             fastest = 30000 / max(1.0, c.best_lap_time) if c.best_lap_time is not None else 0.0
-            penalty = 10000.0 if c.timed_out else 0.0
-            total = progress_reward * 3 + speed_bonus * 3 + c.laps * 5000 + fastest * 3 - penalty
+            total = progress_reward * 3 + speed_bonus * 3 + c.laps * 5000 + fastest * 3
             return dict(distance_reward=round(progress_reward * 3, 2), average_speed=average,
                         speed_bonus=round(speed_bonus * 3, 2), crash_penalty=0.0,
-                        timeout_penalty=penalty, lap_bonus=c.laps * 5000.0,
+                        timeout_penalty=0.0, lap_bonus=c.laps * 5000.0,
                         fastest_lap_bonus=round(fastest * 3, 2), time_penalty=0.0, total=round(total, 2))
 
     def check_progress(self, name):
@@ -1412,7 +1403,7 @@ class DrivingEnvironment:
             return dict(crashed=c.crashed, distance=round(c.distance, 2), forward_progress=round(c.progress, 2),
                         fastest_lap_time=c.best_lap_time if c.best_lap_time is not None else 1,
                         laps=c.laps, checkpoint=0, average_speed=r['average_speed'], elapsed=round(c.elapsed, 2),
-                        reward=r['total'], timed_out=c.timed_out, finished=c.finished,
+                        reward=r['total'], timed_out=False, finished=c.finished,
                         termination_reason=c.termination_reason or None)
 
     def get_results(self, name):
@@ -1421,7 +1412,7 @@ class DrivingEnvironment:
             return dict(car_id=name, crashed=c.crashed, distance_travelled=round(c.distance, 2),
                         forward_progress=round(c.progress, 2), lap_count=c.laps, best_lap_time=c.best_lap_time,
                         average_speed=c.distance / c.elapsed if c.elapsed else 0.0, elapsed=round(c.elapsed, 2),
-                        reward=self.get_rewards(name), timed_out=c.timed_out, finished=c.finished,
+                        reward=self.get_rewards(name), timed_out=False, finished=c.finished,
                         termination_reason=c.termination_reason or None)
 
     def reset(self):
@@ -1612,8 +1603,19 @@ def Self_Test():
     assert e._control(c)['up'] and e._control(c)['right']
     c.elapsed=10; c.distance=100; c.progress=100
     assert e.check_progress('test')['reward']>0
-    c.timed_out=True
-    assert e.get_rewards('test')['timeout_penalty']==10000
+    from types import SimpleNamespace
+    e.geometry = SimpleNamespace(minimum=(0, 0, 0))
+    c.progress_target = (0, 0.5, 10)
+    c.segment_initial = 10.0
+    c.elapsed = 120.0
+    state = dict(position=c.position, quaternion=c.quaternion, speed_kmh=0.0, frames=120001,
+                 airborne_ticks=0, trailing_air=0, impulse=0.0, finished=None)
+    e._accept(c, state, 0.1)
+    assert c.elapsed > 120.0 and not c.crashed
+    assert not e.check_progress('test')['timed_out'] and e.get_rewards('test')['timeout_penalty']==0
+    state['impulse'] = COLLISION_LIMIT + 1.0
+    e._accept(c, state, 0.1)
+    assert c.crashed and c.termination_reason == 'collision'
     print('Python geometry, controls, reward and compatibility tests passed (no native engine).')
 
 
@@ -1644,7 +1646,7 @@ if __name__ == '__main__':
             while True:
                 Reset()
                 ids = [Spawn_Car(f'Demo {i+1}') for i in range(5)]
-                for _ in range(900):
+                while True:
                     frame_started = time.perf_counter()
                     for i, name in enumerate(ids):
                         info = Get_Info(name)
