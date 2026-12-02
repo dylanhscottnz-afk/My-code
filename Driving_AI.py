@@ -112,6 +112,8 @@ epochs = 40
 lr = 0.08
 Clone_Per_Run = 20
 Top_Parents = 4
+Road_Assist = 0.65
+Road_Input_Blend = 0.25
 TRAIN = True
 TrainWithPreData = True
 MaxTime = Env.FIRST_LAP_DEADLINE
@@ -183,11 +185,13 @@ def Load_Weights():
 Main_Weights = None
 
 
-def Get_Outputs(Weights, Raycast1, Raycast2, Raycast3, Speed, Angle):
+def Get_Outputs(Weights, Raycast1, Raycast2, Raycast3, Speed, Angle, Road=None, Guidance=0.0):
     Raycast1 = min(Raycast1 / 400, 1)
     Raycast2 = min(Raycast2 / 400, 1)
     Raycast3 = min(Raycast3 / 400, 1)
     Normalised_Angle = (Angle / 180) - 1
+    if Road is not None:
+        Normalised_Angle += Road_Input_Blend * Guidance * (max(-1, min(1, Road / 45)) - Normalised_Angle)
 
     Answers = {}
     Answers2 = {}
@@ -239,6 +243,10 @@ def Get_Outputs(Weights, Raycast1, Raycast2, Raycast3, Speed, Angle):
         * 45
     ) % 360
 
+    if Road is not None:
+        net_turn = (Angle_Ans - Angle + 180) % 360 - 180
+        road_turn = max(-35, min(35, Road))
+        Angle_Ans = (Angle + net_turn + Road_Assist * Guidance * (road_turn - net_turn)) % 360
     return Speed_Ans, Angle_Ans
 
 
@@ -275,6 +283,11 @@ def Start_Race(Parents, Amount, RaceTime):
             if Info["crashed"]:
                 continue
             alive.append(Car)
+            guidance = Info.get("road_guidance", 0.0)
+            road = None
+            if guidance:
+                centering = math.degrees(math.atan2(Info["road_offset"], 22.0))
+                road = (Info["road_heading_error"] - centering + 180) % 360 - 180
             Speed, Angle = Get_Outputs(
                 Training_Clones[Car],
                 Info["raycast1"],
@@ -282,6 +295,8 @@ def Start_Race(Parents, Amount, RaceTime):
                 Info["raycast3"],
                 Info["speed"],
                 Info["angle"],
+                road,
+                guidance,
             )
             Change_Value(Car, Speed, Angle)
         if not alive:

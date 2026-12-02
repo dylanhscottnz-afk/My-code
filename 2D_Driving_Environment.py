@@ -349,6 +349,60 @@ class TrackGeometry:
         return np.clip(np.minimum(wall,edge)*RAY_PIXELS_PER_METRE, 0, 400).reshape(-1,3).tolist()
 
 
+class RoadGuide:
+    """Optional centerline in world metres for a section of the matching track."""
+
+    def __init__(self, points):
+        self.segments = []
+        travelled = 0.0
+        for (x, y, z), (nx, ny, nz) in zip(points, points[1:]):
+            length = math.hypot(nx - x, nz - z)
+            if not length:
+                raise ValueError("Consecutive guide points must differ horizontally")
+            dx, dz = (nx - x) / length, (nz - z) / length
+            self.segments.append((x, y, z, dx, dz, (ny - y) / length, length, travelled))
+            travelled += length
+        self.length = travelled
+
+    @classmethod
+    def load(cls, map_file):
+        path = map_file.with_suffix(".guide.json")
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data["track_sha256"] != hashlib.sha256(map_file.read_bytes().strip()).hexdigest():
+                raise ValueError("guide matches a different version of this track")
+            points = [tuple(float(n) for n in row) for row in data["points"]]
+            if len(points) < 2 or any(len(p) != 3 or not all(map(math.isfinite, p)) for p in points):
+                raise ValueError("expected at least two finite XYZ points")
+            return cls(points)
+        except (OSError, TypeError, KeyError, ValueError, OverflowError) as exc:
+            print(f"Ignoring {path.name}: {exc}", file=sys.stderr, flush=True)
+            return None
+
+    def sample(self, position, heading):
+        x, y, z = position
+        nearest = None
+        for sx, sy, sz, dx, dz, slope, length, travelled in self.segments:
+            vx, vz = x - sx, z - sz
+            local = vx * dx + vz * dz
+            projected = _clamp(local, 0.0, length)
+            offset = -dz * vx + dx * vz
+            vertical = y - (sy + projected * slope)
+            distance = math.hypot(offset, local - projected)
+            if distance > 12 or abs(vertical) > 3:
+                continue
+            rank = math.hypot(distance, vertical)
+            if nearest is None or rank < nearest[0]:
+                nearest = rank, travelled + projected, offset, math.degrees(math.atan2(dx, -dz))
+        if nearest is None:
+            return None, None, 0.0
+        _, at, offset, road_heading = nearest
+        strength = _clamp(min(at, self.length - at) / 6.0, 0.0, 1.0)
+        return _angle_difference(road_heading, heading), offset, strength
+
+
 @dataclass
 class Car:
     car_id: object
@@ -884,6 +938,7 @@ class DrivingEnvironment:
         self.geometry = None
         self._bridge_map_key = None
         self._geometry_cache = OrderedDict()
+        self.road_guide = None
         self.cars = {}
         self._next_id = 1
         self._native_id = 1
@@ -954,6 +1009,7 @@ class DrivingEnvironment:
             bridge.close()
             raise
         self.bridge, self.geometry = bridge, geometry
+        self.road_guide = RoadGuide.load(map_file)
         self._bridge_map_key = key
         self.tick_fraction = 0.0
 
@@ -1022,7 +1078,9 @@ class DrivingEnvironment:
     def get_info(self, name):
         with self.lock:
             c = self.cars[name]
-            return dict(raycast1=c.rays[0], raycast2=c.rays[1], raycast3=c.rays[2], speed=c.speed,
+            road = self.road_guide.sample(c.position, c.angle) if self.road_guide else (None, None, 0.0)
+            return dict(road_heading_error=road[0], road_offset=road[1], road_guidance=road[2],
+                        raycast1=c.rays[0], raycast2=c.rays[1], raycast3=c.rays[2], speed=c.speed,
                         angle=c.angle, crashed=c.crashed, lap=c.laps, elapsed=c.elapsed, progress=c.progress,
                         best_lap_time=c.best_lap_time if c.best_lap_time is not None else 1,
                         finished=c.finished, position=tuple(c.position), quaternion=tuple(c.quaternion))
@@ -1167,7 +1225,7 @@ class DrivingEnvironment:
     def _stop_bridge(self):
         if self.bridge:
             self.bridge.close()
-        self.bridge = self.geometry = self._bridge_map_key = None
+        self.bridge = self.geometry = self._bridge_map_key = self.road_guide = None
 
     def shutdown(self):
         with self.lock:
@@ -1295,6 +1353,10 @@ def Smoke_Test():
 def Self_Test():
     import numpy as np
     assert _angle_difference(5,355) == 10
+    guide = RoadGuide([(10, 0, 0), (-10, 0, 0)])
+    assert guide.sample((0, 0, -2), 280) == (-10.0, 2.0, 1.0)
+    assert guide.sample((0, 0, 2), 260) == (10.0, -2.0, 1.0)
+    assert guide.sample((0, 10, 0), 270) == (None, None, 0.0)
     assert np.allclose(_rotate([0,0,1],[0,0,0,1]),[0,0,1])
     assert np.allclose(_rotate([0,0,1],[0,1,0,0]),[0,0,-1])
     # Test a synthetic 10m wide flat surface using analytic ray intersections.
