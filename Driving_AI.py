@@ -108,15 +108,15 @@ def Set_Map(Map_Number):
     return Env.Set_Map(Map_Number)
 
 
-epochs = 40
+epochs = 20
 lr = 0.08
-Clone_Per_Run = 50
+Clone_Per_Run = 20
 Top_Parents = 4
 Road_Assist = 0.65
 Road_Input_Blend = 0.25
 TRAIN = True
 TrainWithPreData = True
-MaxTime = Env.FIRST_LAP_DEADLINE
+MaxTime = 400
 Training_Map = 1
 Test_Map = 5
 Training_Clones = {}
