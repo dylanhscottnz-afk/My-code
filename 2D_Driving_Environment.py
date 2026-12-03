@@ -255,7 +255,7 @@ class TrackGeometry:
             raise ValueError('Missing or invalid collision triangles')
         self.triangles = self.vertices.reshape(-1, 3, 3)
         self.mesh = trimesh.Trimesh(vertices=self.vertices, faces=np.arange(len(self.vertices)).reshape(-1, 3), process=False)
-        self.intersector = self.mesh.ray
+        self.intersector = None
         self.ray_backend = "R-tree"
         try:
             from trimesh.ray.ray_pyembree import RayMeshIntersector
@@ -263,9 +263,11 @@ class TrackGeometry:
             self.ray_backend = "Embree (fast)"
         except ImportError:
             try:
-                import rtree
+                self._triangle_tree = self.mesh.triangles_tree
             except ImportError as e:
-                raise RuntimeError('Install raycast dependency: python3 -m pip install rtree') from e
+                raise RuntimeError('Install raycast dependency: python3 -m pip install embreex or rtree') from e
+            self._edge1 = self.triangles[:, 1] - self.triangles[:, 0]
+            self._edge2 = self.triangles[:, 2] - self.triangles[:, 0]
         self.minimum = self.vertices.min(axis=0)
         self.maximum = self.vertices.max(axis=0)
         self._ray_cache = {}
@@ -274,17 +276,43 @@ class TrackGeometry:
         self._ray_cos = np.cos(angles)[None,:,None]
         self._ray_sin = np.sin(angles)[None,:,None]
 
-    def distances(self, origins, directions):
+    def distances(self, origins, directions, limit):
         import numpy as np
         origins = np.asarray(origins, dtype=float).reshape(-1, 3)
         directions = np.asarray(directions, dtype=float).reshape(-1, 3)
         result = np.full(len(origins), np.inf)
         if not len(origins):
             return result
-        points, indexes, _ = self.intersector.intersects_location(origins, directions, multiple_hits=False)
-        if len(indexes):
-            distances = np.linalg.norm(points - origins[indexes], axis=1)
-            np.minimum.at(result, indexes, distances)
+        if self.intersector is not None:
+            points, indexes, _ = self.intersector.intersects_location(origins, directions, multiple_hits=False)
+            result[indexes] = np.linalg.norm(points - origins[indexes], axis=1)
+            result[result > limit] = np.inf
+            return result
+
+        # A floor probe only needs the first four metres below the car. Bounding
+        # that segment avoids testing every road layer underneath a tall track.
+        ends = origins + directions * limit
+        bounds = np.concatenate((np.minimum(origins, ends) - 1e-7,
+                                 np.maximum(origins, ends) + 1e-7), axis=1)
+        candidates = [list(self._triangle_tree.intersection(box)) for box in bounds]
+        rays = np.repeat(np.arange(len(origins)), [len(parts) for parts in candidates])
+        if not len(rays):
+            return result
+        triangles = np.fromiter((i for parts in candidates for i in parts), dtype=np.intp, count=len(rays))
+        direction = directions[rays]
+        edge1, edge2 = self._edge1[triangles], self._edge2[triangles]
+        cross = np.cross(direction, edge2)
+        determinant = np.einsum('ij,ij->i', edge1, cross)
+        valid = np.abs(determinant) > 1e-12
+        inverse = np.divide(1.0, determinant, out=np.zeros_like(determinant), where=valid)
+        relative = origins[rays] - self.triangles[triangles, 0]
+        u = np.einsum('ij,ij->i', relative, cross) * inverse
+        cross = np.cross(relative, edge1)
+        v = np.einsum('ij,ij->i', direction, cross) * inverse
+        distance = np.einsum('ij,ij->i', edge2, cross) * inverse
+        hits = valid & (u >= -1e-9) & (v >= -1e-9) & (u + v <= 1 + 1e-9)
+        hits &= (distance >= -1e-6) & (distance <= limit)
+        np.minimum.at(result, rays[hits], np.maximum(0.0, distance[hits]))
         return result
 
     def sensors(self, cars, forward_sign):
@@ -321,14 +349,15 @@ class TrackGeometry:
         origins = np.repeat(xyz + up*.25, 3, axis=0)
         directions = (forward[:,None,:]*self._ray_cos + right[:,None,:]*self._ray_sin).reshape(-1,3)
         ups = np.repeat(up, 3, axis=0)
-        wall = np.minimum(self.distances(origins, directions), MAX_RAY_METRES)
+        wall = np.minimum(self.distances(origins, directions, MAX_RAY_METRES), MAX_RAY_METRES)
         steps = self._floor_steps
         edge = np.full(len(origins), MAX_RAY_METRES)
         # Preserve the original 1.5m sampling resolution, but stop probing a ray
         # once an edge has been found or the next probe is farther than its wall.
         active = np.arange(len(origins))
-        for start in range(0, len(steps), 5):
-            batch = steps[start:start+5]
+        batch_size = 16 if getattr(self, 'intersector', None) is not None else 5
+        for start in range(0, len(steps), batch_size):
+            batch = steps[start:start+batch_size]
             active = active[wall[active] > batch[0]]
             if not len(active):
                 break
@@ -340,7 +369,7 @@ class TrackGeometry:
                 lift = ups[ids,None,:]
                 probes = (ray+lift*1.5).reshape(-1,3)
                 down = np.broadcast_to(-lift,ray.shape).reshape(-1,3)
-                floor = self.distances(probes,down).reshape(len(ids),-1)
+                floor = self.distances(probes, down, 4.0).reshape(len(ids),-1)
                 missing = floor > 4.0
                 found = missing.any(axis=1)
                 edge[ids[found]] = batch[missing[found].argmax(axis=1)]
@@ -593,6 +622,7 @@ class Car:
     elapsed: float = 0.0
     distance: float = 0.0
     progress: float = 0.0
+    best_progress: float = 0.0
     laps: int = 0
     best_lap_time: object = None
     crashed: bool = False
@@ -635,15 +665,16 @@ def Viewer_URL(port=VIEWER_PORT):
 class LiveViewer:
     def __init__(self, port=VIEWER_PORT):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from socket import IPPROTO_TCP, TCP_NODELAY
         from urllib.parse import urlsplit, parse_qs
         Setup_Viewer()
         self.js = VIEWER_JS.read_bytes()
         self.html = VIEWER_HTML.encode('utf-8')
         self.snapshot = b'{"version":0,"map":1,"running":false,"cars":[],"forward":1,"rayScale":10}'
-        self.track = (0, b'')
+        self.tracks = OrderedDict()
         self.geometry = None
-        self.track_hash = None
         self.version = 0
+        self.next_version = 1
         self.state_lock = threading.Condition()
         self.sequence = 0
         self.closed = False
@@ -658,6 +689,7 @@ class LiveViewer:
 
             def setup(self):
                 super().setup()
+                self.connection.setsockopt(IPPROTO_TCP, TCP_NODELAY, 1)
                 self.connection.settimeout(8)
 
             def do_GET(self):
@@ -681,7 +713,7 @@ class LiveViewer:
                                 viewer.state_lock.wait_for(lambda: viewer.closed or viewer.sequence != last, timeout=2)
                                 if viewer.closed: break
                                 seq, data = viewer.sequence, viewer.snapshot
-                            packet = b'data: '+data+b'\n\n'
+                            packet = b'event: heartbeat\ndata: {}\n\n' if seq == last else b'data: '+data+b'\n\n'
                             self.wfile.write(packet)
                             self.wfile.flush()
                             last = seq
@@ -693,11 +725,13 @@ class LiveViewer:
                         payload = viewer.snapshot
                     kind = 'application/json'
                 elif u.path == '/track':
+                    version = parse_qs(u.query).get('version', [''])[0]
                     with viewer.state_lock:
-                        version, payload = viewer.track
-                    if not payload or parse_qs(u.query).get('version') != [str(version)]:
+                        entry = viewer.tracks.get(version)
+                    if entry is None:
                         self.send_error(404)
                         return
+                    _, payload = entry
                     kind = 'application/octet-stream'
                 else:
                     self.send_error(404)
@@ -728,15 +762,24 @@ class LiveViewer:
         self.last_publish = now
         with env.lock:
             g = env.geometry
-            new_track = None
             if self.geometry is not g:
                 self.geometry = g
-                data = g.vertices.astype('<f4', copy=False).tobytes() if g is not None else b''
-                fingerprint = hashlib.sha256(data).digest()
-                if fingerprint != self.track_hash:
-                    self.track_hash = fingerprint
-                    self.version += 1
-                    new_track = (self.version, data) if g is not None else (0, b'')
+                self.version = 0
+                if g is not None:
+                    with self.state_lock:
+                        for version, (geometry, _) in self.tracks.items():
+                            if geometry is g:
+                                self.tracks.move_to_end(version)
+                                self.version = int(version)
+                                break
+                    if not self.version:
+                        data = g.vertices.astype('<f4', copy=False).tobytes()
+                        self.version = self.next_version
+                        self.next_version += 1
+                        with self.state_lock:
+                            self.tracks[str(self.version)] = g, data
+                            if len(self.tracks) > 5:
+                                self.tracks.popitem(last=False)
             cars = list(env.cars.values())
             active = [c for c in cars if not c.crashed]
             leader = max(active or cars, key=lambda c: c.progress, default=None)
@@ -749,8 +792,6 @@ class LiveViewer:
                                        crashed=c.crashed, finished=c.finished) for c in cars])
             payload = json.dumps(snapshot, separators=(',', ':'), allow_nan=False).encode('utf-8')
             with self.state_lock:
-                if new_track is not None:
-                    self.track = new_track
                 self.snapshot = payload
                 self.sequence += 1
                 self.state_lock.notify_all()
@@ -764,7 +805,123 @@ class LiveViewer:
         self.thread.join(timeout=2)
 
 
-VIEWER_HTML = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>PolyTrack AI · 3D live</title>\n<style>\n*{box-sizing:border-box}body{margin:0;background:#101827;color:#eef4ff;font:14px system-ui,sans-serif;overflow:hidden}canvas{display:block;touch-action:none}#panel{position:fixed;top:12px;left:12px;right:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:13px 15px;border:1px solid #ffffff28;border-radius:14px;background:#0c1726e8;z-index:2}strong{font-size:17px;letter-spacing:.04em}#stats{color:#a8c6e4}button,select{font:inherit;padding:8px 10px;color:#f2f7ff;background:#23374d;border:1px solid #637b96;border-radius:7px}button{cursor:pointer}#hint{position:fixed;bottom:12px;left:12px;right:12px;color:#dcecff;background:#0c1726dd;padding:9px 13px;border-radius:9px;pointer-events:none}#status{color:#fbc774}#speed{font-size:16px;font-weight:bold;color:#70ebc2}#caption{max-width:100%;overflow-wrap:anywhere}#error{position:fixed;top:40%;left:10%;right:10%;background:#19283e;padding:22px;border-radius:12px;z-index:3;display:none}\n</style></head><body><div id="panel"><strong>POLYTRACK AI / 3D</strong><span id="stats">Waiting for simulation</span><span id="speed"></span><span id="perf"></span><button id="quality">Quality: Fast</button><button id="overview">Overview</button><button id="chase">Chase camera</button><select id="target" aria-label="Choose car"><option value="leader">Leading car</option></select><button id="rays">Raycasts: off</button><span id="status">Connecting…</span><span id="caption"></span></div><div id="hint">Drag to orbit · scroll or pinch to zoom · choose Chase camera to follow a car. Gray cars have stopped; green cars finished.</div><div id="error"></div>\n<script type="module">\nconst $=id=>document.getElementById(id);const showError=e=>{$(\'error\').style.display=\'block\';$(\'error\').textContent=String(e)};\ntry {\nconst T=await import(\'./three.module.js\');\nconst renderer=new T.WebGLRenderer({antialias:false,powerPreference:"high-performance"});renderer.setPixelRatio(Math.min(devicePixelRatio,1));renderer.setSize(innerWidth,innerHeight);renderer.outputColorSpace=T.SRGBColorSpace;renderer.setClearColor(0x99bddb);document.body.prepend(renderer.domElement);\nconst scene=new T.Scene();scene.background=new T.Color(0x99bddb);const camera=new T.PerspectiveCamera(55,innerWidth/innerHeight,0.1,10000);camera.position.set(45,45,45);const hemi=new T.HemisphereLight(0xffffff,0x465262,2.1);scene.add(hemi);const sun=new T.DirectionalLight(0xfff3da,2.2);sun.position.set(80,130,45);scene.add(sun);\nlet track=null,ground=null,grid=null,version=-1,wanted=-1,loading=false,state=null,mode=\'overview\',showRays=false,range=75,az=0.7,el=0.65,center=new T.Vector3(),focus=new T.Vector3(),radius=70,first=true;\nconst carParts=[];let capacity=0;const box=(w,h,d)=>new T.BoxGeometry(w,h,d);\n// Three low-poly instances per vehicle instead of eleven detailed parts.\nconst wheelPos=[],wheelNorm=[];for(const x of [-.84,.84])for(const z of [-1.02,1.02]){const indexed=new T.CylinderGeometry(.33,.33,.29,8);const g=indexed.toNonIndexed();g.rotateZ(Math.PI/2);g.translate(x,-.15,z);wheelPos.push(...g.attributes.position.array);wheelNorm.push(...g.attributes.normal.array);g.dispose();indexed.dispose();}const wheels=new T.BufferGeometry();wheels.setAttribute(\'position\',new T.Float32BufferAttribute(wheelPos,3));wheels.setAttribute(\'normal\',new T.Float32BufferAttribute(wheelNorm,3));\nconst specs=[{g:box(1.72,.46,3.1),p:[0,.06,0],color:true},{g:box(1.18,.40,1.35),p:[0,.43,-.25],c:0x142d42},{g:wheels,p:[0,0,0],c:0x20252e}];\nfunction allocate(n){if(n<=capacity)return;capacity=Math.max(16,2**Math.ceil(Math.log2(n)));for(const p of carParts){scene.remove(p.mesh);p.mesh.dispose();p.mesh.material.dispose()}carParts.length=0;for(const s of specs){const mat=new T.MeshLambertMaterial({color:s.color?0xffffff:s.c});const mesh=new T.InstancedMesh(s.g,mat,capacity);mesh.frustumCulled=false;mesh.count=0;mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);scene.add(mesh);carParts.push({mesh,s})}}\nallocate(16);const pos=new T.Vector3(),q=new T.Quaternion(),flip=new T.Quaternion().setFromAxisAngle(new T.Vector3(0,1,0),Math.PI),offset=new T.Vector3(),one=new T.Vector3(1,1,1),matrix=new T.Matrix4(),color=new T.Color();\nconst rayGeo=new T.BufferGeometry();rayGeo.setAttribute(\'position\',new T.BufferAttribute(new Float32Array(18),3));rayGeo.setAttribute(\'color\',new T.Float32BufferAttribute([1,.22,.18,1,.22,.18,.2,1,.4,.2,1,.4,.2,.55,1,.2,.55,1],3));const rayLines=new T.LineSegments(rayGeo,new T.LineBasicMaterial({vertexColors:true,depthTest:false}));rayLines.frustumCulled=false;rayLines.visible=false;scene.add(rayLines);\nfunction chosen(){if(!state?.cars?.length)return null;return state.cars.find(c=>String(c.id)===$(\'target\').value)||state.cars.find(c=>c.id===state.leader)||state.cars[0]}\nfunction carsDraw(){const cars=state?.cars||[];allocate(cars.length);for(let i=0;i<cars.length;i++){const c=cars[i];q.fromArray(c.q).normalize();if(state.forward<0)q.multiply(flip);pos.fromArray(c.p);color.set(c.finished?0x28d688:c.crashed?0x697782:c.id===state.leader?0xffbb25:0x187bea);for(const {mesh,s} of carParts){offset.fromArray(s.p).applyQuaternion(q).add(pos);matrix.compose(offset,q,one);mesh.setMatrixAt(i,matrix);if(s.color)mesh.setColorAt(i,color)}}for(const {mesh} of carParts){mesh.count=cars.length;mesh.instanceMatrix.needsUpdate=true;if(mesh.instanceColor)mesh.instanceColor.needsUpdate=true}const c=chosen();rayLines.visible=!!(showRays&&c);if(rayLines.visible){q.fromArray(c.q).normalize();if(state.forward<0)q.multiply(flip);const origin=new T.Vector3(0,.25,0).applyQuaternion(q).add(new T.Vector3().fromArray(c.p));const a=rayGeo.attributes.position;for(let i=0;i<3;i++){const theta=(i-1)*Math.PI/4;const d=new T.Vector3(-Math.sin(theta),0,Math.cos(theta)).applyQuaternion(q).multiplyScalar(c.r[i]/state.rayScale);a.setXYZ(i*2,origin.x,origin.y,origin.z);a.setXYZ(i*2+1,origin.x+d.x,origin.y+d.y,origin.z+d.z)}a.needsUpdate=true}}\nfunction updateHUD(){const cars=state.cars||[];$(\'stats\').textContent=`Map ${state.map} · ${cars.filter(c=>!c.crashed).length}/${cars.length} active`;$(\'caption\').textContent=state.caption||\'\';const sel=$(\'target\'),old=sel.value;const signature=cars.map(c=>c.id+\':\'+c.name).join(\'|\');if(sel.dataset.signature!==signature){sel.replaceChildren(new Option(\'Leading car\',\'leader\'),...cars.map(c=>new Option(c.name,String(c.id))));sel.value=[...sel.options].some(o=>o.value===old)?old:\'leader\';sel.dataset.signature=signature}const c=chosen();$(\'speed\').textContent=c?`${Math.round(c.speed)} km/h` : \'\'}\nasync function loadTrack(v){if(loading||v<=0||v===version)return;loading=true;try{const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),15000);let r;try{r=await fetch(\'./track?version=\'+v,{cache:\'no-store\',signal:ctl.signal});}finally{clearTimeout(timer);}if(!r.ok)throw Error(\'Track changed; retrying\');const arr=new Float32Array(await r.arrayBuffer());if(v!==wanted)return;const g=new T.BufferGeometry();g.setAttribute(\'position\',new T.BufferAttribute(arr,3));g.computeVertexNormals();g.computeBoundingBox();const cs=new Float32Array(arr.length);const norm=g.attributes.normal.array;const road=new T.Color(0xced6e0),wall=new T.Color(0x66809c),under=new T.Color(0x8a9bab);for(let i=0;i<arr.length;i+=9){const n=norm[i+1];const c=n>.45?road:n<-.45?under:wall;for(let j=i;j<i+9;j+=3){const shade=.72+.28*Math.max(0,norm[i]*.35+norm[i+1]*.85+norm[i+2]*.39);cs[j]=c.r*shade;cs[j+1]=c.g*shade;cs[j+2]=c.b*shade}}g.setAttribute(\'color\',new T.BufferAttribute(cs,3));if(track){scene.remove(track);track.geometry.dispose();track.material.dispose()}track=new T.Mesh(g,new T.MeshBasicMaterial({vertexColors:true,side:T.DoubleSide}));scene.add(track);const bounds=g.boundingBox;bounds.getCenter(center);radius=Math.max(20,bounds.getSize(new T.Vector3()).length()*.65);range=radius*1.5;focus.copy(center);if(ground){scene.remove(ground);ground.geometry.dispose();ground.material.dispose()}ground=new T.Mesh(new T.PlaneGeometry(radius*10,radius*10),new T.MeshBasicMaterial({color:0x8cab87}));ground.rotation.x=-Math.PI/2;ground.position.set(center.x,bounds.min.y-1.5,center.z);scene.add(ground);if(grid){scene.remove(grid);grid.geometry.dispose();grid.material.dispose()}grid=new T.GridHelper(radius*8,Math.max(10,Math.min(100,Math.ceil(radius))),0x769a78,0x90ad8a);grid.position.copy(ground.position);grid.position.y+=.02;scene.add(grid);version=v;first=true;camera.far=Math.max(10000,radius*15);camera.updateProjectionMatrix();carsDraw()}catch(e){console.warn(e)}finally{loading=false}}\nlet incoming=null,lastPacket=0,packetInterval=50,packetStart=0,previous=new Map(),packetRate=0,source=null,polling=false,lastHud=0,dirty=true;\nfunction accept(s){const now=performance.now();if(lastPacket){const d=now-lastPacket;if(d>2&&d<5000)packetInterval=.8*packetInterval+.2*d;}lastPacket=now;packetStart=now;const same=state&&state.generation===s.generation&&state.version===s.version;previous=new Map(same?state.cars.map(c=>[c.id,c]):[]);incoming=s;state={...s,cars:s.cars.map(c=>({...c,p:[...c.p],q:[...c.q]}))};wanted=s.version;if(wanted!==version){if(wanted>0)loadTrack(wanted);else if(track){scene.remove(track);track.geometry.dispose();track.material.dispose();track=null;version=0}}dirty=true;$(\'status\').textContent=s.running?(wanted===version?\'Live\':\'Loading 3D track…\'):\'Waiting for training\';}\nlet retryTimer=null,checking=false;\nasync function boundedFetch(url){const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),3500);try{const res=await fetch(url,{cache:\'no-store\',signal:ctl.signal});if(!res.ok)throw Error(res.status);return await res.json()}finally{clearTimeout(timer)}}\nfunction connect(){if(source||polling)return;if(!window.EventSource){fallback();return;}source=new EventSource(\'./stream\');source.onmessage=e=>{try{accept(JSON.parse(e.data));}catch(err){console.warn(err)}};source.onerror=()=>{if(!lastPacket||performance.now()-lastPacket>3500)fallback()};}\nasync function fallback(){if(polling)return;polling=true;if(source){source.close();source=null}let errors=0;while(polling){try{accept(await boundedFetch(\'./state\'));errors=0}catch(e){errors++;$(\'status\').textContent=\'Disconnected · retrying automatically\';}await new Promise(r=>setTimeout(r,errors?Math.min(2000,250*errors):120))}}\nsetInterval(()=>{if(!polling&&(!lastPacket||performance.now()-lastPacket>4500))fallback()},5000);\naddEventListener(\'online\',()=>{if(!source&&!polling)connect()});\nconnect();\nconst qa=new T.Quaternion(),qb=new T.Quaternion();let settling=false;\nfunction interpolate(now){if(!incoming||!state)return false;const t=Math.min(1,(now-packetStart)/Math.max(30,Math.min(500,packetInterval)));if(!dirty&&!settling)return false;for(let i=0;i<incoming.cars.length;i++){const dst=state.cars[i],end=incoming.cars[i],begin=previous.get(end.id);if(!begin)continue;for(let j=0;j<3;j++)dst.p[j]=begin.p[j]+(end.p[j]-begin.p[j])*t;qa.fromArray(begin.q).normalize();qb.fromArray(end.q).normalize();qa.slerp(qb,t).toArray(dst.q)}dirty=false;settling=t<1;return true;}\nlet highQuality=false;$(\'quality\').onclick=()=>{highQuality=!highQuality;renderer.setPixelRatio(highQuality?Math.min(devicePixelRatio,1.5):Math.min(devicePixelRatio,1));renderer.setSize(innerWidth,innerHeight);$(\'quality\').textContent=\'Quality: \'+(highQuality?\'High\':\'Fast\')};\n$(\'overview\').onclick=()=>{mode=\'overview\';range=radius*1.5;focus.copy(center);first=true};$(\'chase\').onclick=()=>{mode=\'chase\';first=true};$(\'target\').onchange=()=>{mode=\'chase\';first=true};$(\'rays\').onclick=()=>{showRays=!showRays;$(\'rays\').textContent=\'Raycasts: \'+(showRays?\'on\':\'off\');carsDraw()};\nlet drag=null;const pointers=new Map();let pinch=null;const cv=renderer.domElement;cv.addEventListener(\'pointerdown\',e=>{cv.setPointerCapture(e.pointerId);pointers.set(e.pointerId,[e.clientX,e.clientY]);drag=[e.clientX,e.clientY];if(pointers.size===2){const [a,b]=[...pointers.values()];pinch=Math.hypot(a[0]-b[0],a[1]-b[1])}});cv.addEventListener(\'pointermove\',e=>{if(!pointers.has(e.pointerId))return;pointers.set(e.pointerId,[e.clientX,e.clientY]);if(pointers.size===2){const [a,b]=[...pointers.values()];const d=Math.hypot(a[0]-b[0],a[1]-b[1]);if(pinch&&d>0)range=T.MathUtils.clamp(range*pinch/d,3,radius*8);pinch=d;mode=\'overview\';return}if(drag){mode=\'overview\';az-=(e.clientX-drag[0])*.008;el=T.MathUtils.clamp(el+(e.clientY-drag[1])*.008,.05,1.52);drag=[e.clientX,e.clientY]}});for(const event of [\'pointerup\',\'pointercancel\'])cv.addEventListener(event,e=>{pointers.delete(e.pointerId);drag=pointers.size?[...pointers.values()][0]:null;pinch=null});cv.addEventListener(\'wheel\',e=>{e.preventDefault();mode=\'overview\';range=T.MathUtils.clamp(range*Math.exp(e.deltaY*.001),3,radius*8)},{passive:false});\nconst desired=new T.Vector3(),look=new T.Vector3(),fwd=new T.Vector3(),orbit=new T.Vector3();let frames=0,lastFPS=performance.now();function animate(now=performance.now()){requestAnimationFrame(animate);if(interpolate(now)&&(wanted===version||wanted===0))carsDraw();if(state&&now-lastHud>250){updateHUD();lastHud=now;}const c=chosen();if(mode===\'chase\'&&c){q.fromArray(c.q).normalize();fwd.set(0,0,state.forward).applyQuaternion(q);look.fromArray(c.p).addScaledVector(fwd,5);desired.fromArray(c.p).addScaledVector(fwd,-8);desired.y+=4.4;focus.lerp(look,first?1:.15)}else{orbit.set(Math.sin(az)*Math.cos(el),Math.sin(el),Math.cos(az)*Math.cos(el));desired.copy(focus).addScaledVector(orbit,range)}camera.position.lerp(desired,first?1:.18);camera.lookAt(focus);first=false;renderer.render(scene,camera);frames++;if(now-lastFPS>=1000){const fps=Math.round(frames*1000/(now-lastFPS));$(\'perf\').textContent=`${fps} FPS · ${state?.simHz||0}/30 sim Hz · ${lastPacket?Math.round(1000/packetInterval):0} updates/s`;lastFPS=now;frames=0}}animate();addEventListener(\'resize\',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});\n}catch(e){showError(\'3D viewer could not start: \'+e.message+\' — make sure WebGL is enabled and Three.js was installed.\');console.error(e)}\n</script></body></html>\n'
+VIEWER_HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>PolyTrack AI · 3D live</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101827;color:#eef4ff;font:14px system-ui,sans-serif;overflow:hidden}canvas{display:block;touch-action:none}#panel{position:fixed;top:12px;left:12px;right:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:13px 15px;border:1px solid #ffffff28;border-radius:14px;background:#0c1726e8;z-index:2}strong{font-size:17px;letter-spacing:.04em}#stats{color:#a8c6e4}button,select{font:inherit;padding:8px 10px;color:#f2f7ff;background:#23374d;border:1px solid #637b96;border-radius:7px}button{cursor:pointer}#hint{position:fixed;bottom:12px;left:12px;right:12px;color:#dcecff;background:#0c1726dd;padding:9px 13px;border-radius:9px;pointer-events:none}#status{color:#fbc774}#speed{font-size:16px;font-weight:bold;color:#70ebc2}#caption{max-width:100%;overflow-wrap:anywhere}#error{position:fixed;top:40%;left:10%;right:10%;background:#19283e;padding:22px;border-radius:12px;z-index:3;display:none}
+</style></head><body><div id="panel"><strong>POLYTRACK AI / 3D</strong><span id="stats">Waiting for simulation</span><span id="speed"></span><span id="perf"></span><button id="quality">Quality: Fast</button><button id="overview">Overview</button><button id="chase">Chase camera</button><select id="target" aria-label="Choose car"><option value="leader">Leading car</option></select><button id="rays">Raycasts: off</button><span id="status">Connecting…</span><span id="caption"></span></div><div id="hint">Drag to orbit · scroll or pinch to zoom · choose Chase camera to follow a car. Gray cars have stopped; green cars finished.</div><div id="error"></div>
+<script type="module">
+const $=id=>document.getElementById(id);const showError=e=>{$('error').style.display='block';$('error').textContent=String(e)};
+try {
+const T=await import('./three.module.js');
+const renderer=new T.WebGLRenderer({antialias:false,powerPreference:"high-performance"});renderer.outputColorSpace=T.SRGBColorSpace;renderer.setClearColor(0x99bddb);document.body.prepend(renderer.domElement);
+const scene=new T.Scene();scene.background=new T.Color(0x99bddb);const camera=new T.PerspectiveCamera(55,innerWidth/innerHeight,0.1,10000);camera.position.set(45,45,45);const hemi=new T.HemisphereLight(0xffffff,0x465262,2.1);scene.add(hemi);const sun=new T.DirectionalLight(0xfff3da,2.2);sun.position.set(80,130,45);scene.add(sun);
+const tracks=new Map();let track=null,ground=null,grid=null,version=-1,wanted=-1,loading=false,state=null,mode='overview',showRays=false,range=75,az=0.7,el=0.65,center=new T.Vector3(),focus=new T.Vector3(),radius=70,first=true;
+const carParts=[];let capacity=0;const box=(w,h,d)=>new T.BoxGeometry(w,h,d);
+// Three low-poly instances per vehicle instead of eleven detailed parts.
+const wheelPos=[],wheelNorm=[];for(const x of [-.84,.84])for(const z of [-1.02,1.02]){const indexed=new T.CylinderGeometry(.33,.33,.29,8);const g=indexed.toNonIndexed();g.rotateZ(Math.PI/2);g.translate(x,-.15,z);wheelPos.push(...g.attributes.position.array);wheelNorm.push(...g.attributes.normal.array);g.dispose();indexed.dispose();}const wheels=new T.BufferGeometry();wheels.setAttribute('position',new T.Float32BufferAttribute(wheelPos,3));wheels.setAttribute('normal',new T.Float32BufferAttribute(wheelNorm,3));
+const specs=[{g:box(1.72,.46,3.1),p:[0,.06,0],color:true},{g:box(1.18,.40,1.35),p:[0,.43,-.25],c:0x142d42},{g:wheels,p:[0,0,0],c:0x20252e}];
+function allocate(n){if(n<=capacity)return;capacity=Math.max(16,2**Math.ceil(Math.log2(n)));for(const p of carParts){scene.remove(p.mesh);p.mesh.dispose();p.mesh.material.dispose()}carParts.length=0;for(const s of specs){const mat=new T.MeshLambertMaterial({color:s.color?0xffffff:s.c});const mesh=new T.InstancedMesh(s.g,mat,capacity);mesh.frustumCulled=false;mesh.count=0;mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);scene.add(mesh);carParts.push({mesh,s})}}
+allocate(16);const pos=new T.Vector3(),q=new T.Quaternion(),flip=new T.Quaternion().setFromAxisAngle(new T.Vector3(0,1,0),Math.PI),offset=new T.Vector3(),one=new T.Vector3(1,1,1),matrix=new T.Matrix4(),color=new T.Color();
+const rayGeo=new T.BufferGeometry();rayGeo.setAttribute('position',new T.BufferAttribute(new Float32Array(18),3));rayGeo.setAttribute('color',new T.Float32BufferAttribute([1,.22,.18,1,.22,.18,.2,1,.4,.2,1,.4,.2,.55,1,.2,.55,1],3));const rayLines=new T.LineSegments(rayGeo,new T.LineBasicMaterial({vertexColors:true,depthTest:false}));rayLines.frustumCulled=false;rayLines.visible=false;scene.add(rayLines);
+function chosen(){if(!state?.cars?.length)return null;return state.cars.find(c=>String(c.id)===$('target').value)||state.cars.find(c=>c.id===state.leader)||state.cars[0]}
+function carsDraw(){const cars=state?.cars||[];allocate(cars.length);for(let i=0;i<cars.length;i++){const c=cars[i];q.fromArray(c.q).normalize();if(state.forward<0)q.multiply(flip);pos.fromArray(c.p);color.set(c.finished?0x28d688:c.crashed?0x697782:c.id===state.leader?0xffbb25:0x187bea);for(const {mesh,s} of carParts){offset.fromArray(s.p).applyQuaternion(q).add(pos);matrix.compose(offset,q,one);mesh.setMatrixAt(i,matrix);if(s.color)mesh.setColorAt(i,color)}}for(const {mesh} of carParts){mesh.count=cars.length;mesh.instanceMatrix.needsUpdate=true;if(mesh.instanceColor)mesh.instanceColor.needsUpdate=true}const c=chosen();rayLines.visible=!!(showRays&&c);if(rayLines.visible){q.fromArray(c.q).normalize();if(state.forward<0)q.multiply(flip);const origin=new T.Vector3(0,.25,0).applyQuaternion(q).add(new T.Vector3().fromArray(c.p));const a=rayGeo.attributes.position;for(let i=0;i<3;i++){const theta=(i-1)*Math.PI/4;const d=new T.Vector3(-Math.sin(theta),0,Math.cos(theta)).applyQuaternion(q).multiplyScalar(c.r[i]/state.rayScale);a.setXYZ(i*2,origin.x,origin.y,origin.z);a.setXYZ(i*2+1,origin.x+d.x,origin.y+d.y,origin.z+d.z)}a.needsUpdate=true}}
+function updateHUD(){const cars=state.cars||[];$('stats').textContent=`Map ${state.map} · ${cars.filter(c=>!c.crashed).length}/${cars.length} active`;$('caption').textContent=state.caption||'';const sel=$('target'),old=sel.value;const signature=cars.map(c=>c.id+':'+c.name).join('|');if(sel.dataset.signature!==signature){sel.replaceChildren(new Option('Leading car','leader'),...cars.map(c=>new Option(c.name,String(c.id))));sel.value=[...sel.options].some(o=>o.value===old)?old:'leader';sel.dataset.signature=signature}const c=chosen();$('speed').textContent=c?`${Math.round(c.speed)} km/h` : ''}
+function showTrack(v, mesh) {
+  if(track) scene.remove(track);
+  track=mesh;
+  scene.add(track);
+  const bounds=track.geometry.boundingBox;
+  const newCenter=bounds.getCenter(new T.Vector3());
+  radius=Math.max(20,bounds.getSize(new T.Vector3()).length()*.65);
+  center.copy(newCenter);range=radius*1.5;focus.copy(center);
+  if(!ground){
+    ground=new T.Mesh(new T.PlaneGeometry(1,1),new T.MeshBasicMaterial({color:0x8cab87}));
+    ground.rotation.x=-Math.PI/2;scene.add(ground);
+    grid=new T.GridHelper(1,80,0x769a78,0x90ad8a);scene.add(grid);
+  }
+  ground.scale.set(radius*10,radius*10,1);
+  ground.position.set(center.x,bounds.min.y-1.5,center.z);
+  grid.scale.setScalar(radius*8);grid.position.copy(ground.position);grid.position.y+=.02;
+  version=v;first=true;camera.far=Math.max(10000,radius*15);
+  camera.updateProjectionMatrix();carsDraw();
+}
+const trackMaterial=new T.MeshBasicMaterial({vertexColors:true,side:T.DoubleSide});
+const roadColor=new T.Color(0xced6e0),wallColor=new T.Color(0x66809c),underColor=new T.Color(0x8a9bab);
+function makeTrack(arr) {
+  const g=new T.BufferGeometry();
+  g.setAttribute('position',new T.BufferAttribute(arr,3));
+  const colors=new Uint8Array(arr.length);
+  for(let i=0;i<arr.length;i+=9){
+    const ax=arr[i+3]-arr[i],ay=arr[i+4]-arr[i+1],az=arr[i+5]-arr[i+2];
+    const bx=arr[i+6]-arr[i],by=arr[i+7]-arr[i+1],bz=arr[i+8]-arr[i+2];
+    const nx=ay*bz-az*by,ny=az*bx-ax*bz,nz=ax*by-ay*bx;
+    const length=Math.hypot(nx,ny,nz)||1;
+    const c=ny/length>.45?roadColor:ny/length<-.45?underColor:wallColor;
+    const shade=255*(.72+.28*Math.max(0,(nx*.35+ny*.85+nz*.39)/length));
+    for(let j=i;j<i+9;j+=3){
+      colors[j]=Math.min(255,Math.round(c.r*shade));
+      colors[j+1]=Math.min(255,Math.round(c.g*shade));
+      colors[j+2]=Math.min(255,Math.round(c.b*shade));
+    }
+  }
+  g.setAttribute('color',new T.BufferAttribute(colors,3,true));g.computeBoundingBox();
+  return new T.Mesh(g,trackMaterial);
+}
+async function loadTrack(v){
+  if(v<=0||v===version)return;
+  if(tracks.has(v)){
+    const mesh=tracks.get(v);tracks.delete(v);tracks.set(v,mesh);showTrack(v,mesh);return;
+  }
+  if(loading)return;
+  loading=true;
+  const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),10000);
+  try{
+    const response=await fetch('./track?version='+v,{signal:ctl.signal});
+    if(!response.ok)throw Error('Track changed; retrying');
+    const arr=new Float32Array(await response.arrayBuffer());
+    if(v!==wanted)return;
+    const mesh=makeTrack(arr);tracks.set(v,mesh);
+    if(tracks.size>5){
+      const oldest=tracks.keys().next().value;
+      tracks.get(oldest).geometry.dispose();tracks.delete(oldest);
+    }
+    showTrack(v,mesh);
+  }catch(e){if(v===wanted)console.warn(e)}
+  finally{clearTimeout(timer);loading=false;if(wanted>0&&wanted!==v)loadTrack(wanted)}
+}
+let incoming=null,lastPacket=0,packetInterval=50,packetStart=0,previous=new Map(),packetRate=0,source=null,polling=false,lastHud=0,dirty=true;
+function accept(s){const now=performance.now();if(lastPacket){const d=now-lastPacket;if(d>2&&d<5000)packetInterval=.8*packetInterval+.2*d;}lastPacket=now;packetStart=now;const same=state&&state.generation===s.generation&&state.version===s.version;previous=new Map(same?state.cars.map(c=>[c.id,c]):[]);incoming=s;state={...s,cars:s.cars.map(c=>({...c,p:[...c.p],q:[...c.q]}))};wanted=s.version;if(wanted!==version){if(wanted>0)loadTrack(wanted);else if(track){scene.remove(track);track=null;version=0}}dirty=true;$('status').textContent=s.running?(wanted===version?'Live':'Loading 3D track…'):'Waiting for training';}
+let lastContact=performance.now();
+async function boundedFetch(url){const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),3500);try{const res=await fetch(url,{cache:'no-store',signal:ctl.signal});if(!res.ok)throw Error(res.status);return await res.json()}finally{clearTimeout(timer)}}
+function connect(){if(source||polling)return;if(!window.EventSource){fallback();return;}source=new EventSource('./stream');source.addEventListener('heartbeat',()=>{lastContact=performance.now()});source.onmessage=e=>{lastContact=performance.now();try{accept(JSON.parse(e.data));}catch(err){console.warn(err)}};source.onerror=()=>{if(performance.now()-lastContact>3500)fallback()};}
+async function fallback(){if(polling)return;polling=true;if(source){source.close();source=null}let errors=0;while(polling){try{accept(await boundedFetch('./state'));errors=0}catch(e){errors++;$('status').textContent='Disconnected · retrying automatically';}await new Promise(r=>setTimeout(r,errors?Math.min(2000,250*errors):120))}}
+setInterval(()=>{if(!polling&&performance.now()-lastContact>4500)fallback()},5000);
+addEventListener('online',()=>{if(!source&&!polling)connect()});
+connect();
+const qa=new T.Quaternion(),qb=new T.Quaternion();let settling=false;
+function interpolate(now){if(!incoming||!state)return false;const t=Math.min(1,(now-packetStart)/Math.max(30,Math.min(500,packetInterval)));if(!dirty&&!settling)return false;for(let i=0;i<incoming.cars.length;i++){const dst=state.cars[i],end=incoming.cars[i],begin=previous.get(end.id);if(!begin)continue;for(let j=0;j<3;j++)dst.p[j]=begin.p[j]+(end.p[j]-begin.p[j])*t;qa.fromArray(begin.q).normalize();qb.fromArray(end.q).normalize();qa.slerp(qb,t).toArray(dst.q)}dirty=false;settling=t<1;return true;}
+let highQuality=false;
+function resize() {
+  const pixelBudget=highQuality?3000000:1050000;
+  renderer.setPixelRatio(Math.min(devicePixelRatio, highQuality?1.5:1,
+                                 Math.sqrt(pixelBudget/(innerWidth*innerHeight))));
+  renderer.setSize(innerWidth,innerHeight);
+  camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();
+}
+resize();
+$('quality').onclick=()=>{
+  highQuality=!highQuality;resize();$('quality').textContent='Quality: '+(highQuality?'High':'Fast');
+};
+$('overview').onclick=()=>{mode='overview';range=radius*1.5;focus.copy(center);first=true};$('chase').onclick=()=>{mode='chase';first=true};$('target').onchange=()=>{mode='chase';first=true};$('rays').onclick=()=>{showRays=!showRays;$('rays').textContent='Raycasts: '+(showRays?'on':'off');carsDraw()};
+let drag=null;const pointers=new Map();let pinch=null;const cv=renderer.domElement;cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);pointers.set(e.pointerId,[e.clientX,e.clientY]);drag=[e.clientX,e.clientY];if(pointers.size===2){const [a,b]=[...pointers.values()];pinch=Math.hypot(a[0]-b[0],a[1]-b[1])}});cv.addEventListener('pointermove',e=>{if(!pointers.has(e.pointerId))return;pointers.set(e.pointerId,[e.clientX,e.clientY]);if(pointers.size===2){const [a,b]=[...pointers.values()];const d=Math.hypot(a[0]-b[0],a[1]-b[1]);if(pinch&&d>0)range=T.MathUtils.clamp(range*pinch/d,3,radius*8);pinch=d;mode='overview';return}if(drag){mode='overview';az-=(e.clientX-drag[0])*.008;el=T.MathUtils.clamp(el+(e.clientY-drag[1])*.008,.05,1.52);drag=[e.clientX,e.clientY]}});for(const event of ['pointerup','pointercancel'])cv.addEventListener(event,e=>{pointers.delete(e.pointerId);drag=pointers.size?[...pointers.values()][0]:null;pinch=null});cv.addEventListener('wheel',e=>{e.preventDefault();mode='overview';range=T.MathUtils.clamp(range*Math.exp(e.deltaY*.001),3,radius*8)},{passive:false});
+const desired=new T.Vector3(),look=new T.Vector3(),fwd=new T.Vector3(),orbit=new T.Vector3();let frames=0,lastFPS=performance.now(),lastFrame=0;function animate(now=performance.now()){requestAnimationFrame(animate);
+const interval=1000/(highQuality?60:30),delta=now-lastFrame;
+if(delta<interval-1)return;
+lastFrame=now-(Math.max(0,delta-interval)%interval);
+if(interpolate(now)&&(wanted===version||wanted===0))carsDraw();if(state&&now-lastHud>250){updateHUD();lastHud=now;}const c=chosen();if(mode==='chase'&&c){q.fromArray(c.q).normalize();fwd.set(0,0,state.forward).applyQuaternion(q);look.fromArray(c.p).addScaledVector(fwd,5);desired.fromArray(c.p).addScaledVector(fwd,-8);desired.y+=4.4;focus.lerp(look,first?1:.15)}else{orbit.set(Math.sin(az)*Math.cos(el),Math.sin(el),Math.cos(az)*Math.cos(el));desired.copy(focus).addScaledVector(orbit,range)}camera.position.lerp(desired,first?1:.18);camera.lookAt(focus);first=false;renderer.render(scene,camera);frames++;if(now-lastFPS>=1000){const fps=Math.round(frames*1000/(now-lastFPS));$('perf').textContent=`${fps} FPS · ${state?.simHz||0}/30 sim Hz · ${lastPacket?Math.round(1000/packetInterval):0} updates/s`;lastFPS=now;frames=0}}animate();addEventListener('resize',resize);
+}catch(e){showError('3D viewer could not start: '+e.message+' — make sure WebGL is enabled and Three.js was installed.');console.error(e)}
+</script></body></html>
+'''
 
 
 # Real-browser mode uses the 0.6.2 game's own renderer and simulation worker.
@@ -1113,6 +1270,7 @@ class DrivingEnvironment:
         self.geometry = None
         self._bridge_map_key = None
         self._geometry_cache = OrderedDict()
+        self._idle_bridges = OrderedDict()
         self.road_guide = None
         self.progress_landmarks = ()
         self.cars = {}
@@ -1166,7 +1324,9 @@ class DrivingEnvironment:
                 if self.viewer is not None:self.viewer.status(f"Loading actual PolyTrack map {self.map_number}")
                 bridge = BrowserBridge(race_file, self.browser_session, cached[3] if cached else None)
             else:
-                bridge = Bridge(race_file, include_geometry=cached is None)
+                bridge = self._idle_bridges.pop(key, None) if cached else None
+                if bridge is None:
+                    bridge = Bridge(race_file, include_geometry=cached is None)
         try:
             if bridge.meta.get('checkpoints', 0) or any(bridge.meta.get('checkpoint_positions', ())):
                 raise RuntimeError('Checkpoint-free track still contains a checkpoint detector')
@@ -1192,7 +1352,9 @@ class DrivingEnvironment:
                 bridge.call('delete', ids=[0])
                 self._geometry_cache[(self.browser_mode, key)] = (geometry, self.forward_sign, None, bridge.meta)
                 while len(self._geometry_cache) > 5:
-                    self._geometry_cache.popitem(last=False)
+                    (browser, stale_key), _ = self._geometry_cache.popitem(last=False)
+                    if not browser and stale_key in self._idle_bridges:
+                        self._idle_bridges.pop(stale_key).close()
                 print("Raycast engine: " + geometry.ray_backend, flush=True)
         except BaseException:
             bridge.close()
@@ -1224,12 +1386,18 @@ class DrivingEnvironment:
         with self.lock:
             _, key = self._map_key(number)
             reuse = self.bridge is not None and not self.browser_mode and key == self._bridge_map_key
-            if reuse:
+            if self.bridge is not None and not self.browser_mode:
                 if self.cars:
                     self.bridge.call('delete', ids=[c.native_id for c in self.cars.values()])
-                self.tick_fraction = 0.0
-            else:
+                if not reuse:
+                    self._idle_bridges[self._bridge_map_key] = self.bridge
+                    self.bridge = None
+                    if len(self._idle_bridges) > 4:
+                        _, oldest = self._idle_bridges.popitem(last=False)
+                        oldest.close()
+            if not reuse:
                 self._stop_bridge()
+            self.tick_fraction = 0.0
             self.cars.clear()
             self.generation += 1
             self._next_id = self._native_id = 1
@@ -1255,7 +1423,7 @@ class DrivingEnvironment:
             c = Car(name, native, s['position'], s['quaternion'])
             c.angle = c.target_angle = self._yaw(c.quaternion)
             c.speed = _clamp(abs(s['speed_kmh']) / MAX_SPEED_KMH, 0, 1)
-            self._set_progress_target(c)
+            self._set_progress_target(c, c.position)
             c.last_frames = s['frames']
             if self.start_rays is None:
                 self.start_rays = self.geometry.sensors([c], self.forward_sign)[0]
@@ -1297,20 +1465,21 @@ class DrivingEnvironment:
                     down=speed_error < -0.025 and c.speed > 0.04,
                     left=error < -2.0, right=error > 2.0)
 
-    def _set_progress_target(self, c):
+    def _set_progress_target(self, c, origin):
         if c.landmark_index < len(self.progress_landmarks):
             candidates = (point for point, _ in self.progress_landmarks[c.landmark_index])
         else:
             candidates = self.bridge.meta['finish_positions']
-        c.progress_target = min(candidates, key=lambda p: math.dist(c.position, p))
-        c.segment_initial = math.dist(c.position, c.progress_target)
+        c.progress_target = min(candidates, key=lambda p: math.dist(origin, p))
+        c.segment_initial = math.dist(origin, c.progress_target)
 
     def _accept(self, c, s, seconds):
         if not all(math.isfinite(x) for x in (*s['position'], *s['quaternion'], s['speed_kmh'])):
             c.crashed, c.termination_reason = True, 'invalid_physics'
             return
         c.elapsed += seconds
-        delta = math.dist(c.position, s['position'])
+        previous_position = c.position
+        delta = math.dist(previous_position, s['position'])
         if delta >= 40 or s['frames'] < c.last_frames:
             c.crashed, c.termination_reason = True, 'unexpected_reset'
             return
@@ -1320,16 +1489,27 @@ class DrivingEnvironment:
         c.quaternion = s['quaternion']
         c.angle = self._yaw(c.quaternion, c.angle)
         c.speed = _clamp(abs(s['speed_kmh']) / MAX_SPEED_KMH, 0, 1)
-        remaining = math.dist(c.position, c.progress_target)
-        segment = _clamp(c.segment_initial - remaining, -10.0, c.segment_initial)
         if c.landmark_index < len(self.progress_landmarks):
             group = self.progress_landmarks[c.landmark_index]
-            if any(math.dist(c.position, point) <= radius for point, radius in group):
-                c.passed_distance += max(0.0, segment)
-                c.landmark_index += 1
-                self._set_progress_target(c)
-                segment = 0.0
+            motion = tuple(b - a for a, b in zip(previous_position, c.position))
+            # Score a landmark crossed between updates. Measure the new segment
+            # from the crossing so a fast car keeps the progress in this step.
+            for point, radius in group:
+                fraction = 0.0
+                if delta:
+                    projection = sum((p - a) * d for p, a, d in zip(point, previous_position, motion))
+                    fraction = _clamp(projection / (delta * delta), 0.0, 1.0)
+                nearest = tuple(a + d * fraction for a, d in zip(previous_position, motion))
+                distance = math.dist(nearest, point)
+                if distance <= radius:
+                    c.passed_distance += max(0.0, c.segment_initial - math.dist(nearest, c.progress_target))
+                    c.landmark_index += 1
+                    self._set_progress_target(c, nearest)
+                    break
+        remaining = math.dist(c.position, c.progress_target)
+        segment = _clamp(c.segment_initial - remaining, -10.0, c.segment_initial)
         c.progress = (c.passed_distance + segment) * PIXELS_PER_METRE
+        c.best_progress = max(c.best_progress, c.progress)
         if s['airborne_ticks'] >= round(seconds * 1000):
             c.air += seconds
         else:
@@ -1385,8 +1565,8 @@ class DrivingEnvironment:
         with self.lock:
             c = self.cars[name]
             average = c.distance / c.elapsed if c.elapsed else 0.0
-            progress_reward = max(-100.0, c.progress)
-            factor = min(1.0, max(0.0, c.progress) / 1500.0)
+            progress_reward = c.best_progress
+            factor = min(1.0, c.best_progress / 1500.0)
             ratio = _clamp(average / (MAX_SPEED_KMH / 3.6 * PIXELS_PER_METRE), 0, 1)
             speed_bonus = 5000 * ratio ** 2 * factor
             fastest = 30000 / max(1.0, c.best_lap_time) if c.best_lap_time is not None else 0.0
@@ -1400,7 +1580,7 @@ class DrivingEnvironment:
         with self.lock:
             c = self.cars[name]
             r = self.get_rewards(name)
-            return dict(crashed=c.crashed, distance=round(c.distance, 2), forward_progress=round(c.progress, 2),
+            return dict(crashed=c.crashed, distance=round(c.distance, 2), forward_progress=round(c.best_progress, 2),
                         fastest_lap_time=c.best_lap_time if c.best_lap_time is not None else 1,
                         laps=c.laps, checkpoint=0, average_speed=r['average_speed'], elapsed=round(c.elapsed, 2),
                         reward=r['total'], timed_out=False, finished=c.finished,
@@ -1410,7 +1590,7 @@ class DrivingEnvironment:
         with self.lock:
             c = self.cars[name]
             return dict(car_id=name, crashed=c.crashed, distance_travelled=round(c.distance, 2),
-                        forward_progress=round(c.progress, 2), lap_count=c.laps, best_lap_time=c.best_lap_time,
+                        forward_progress=round(c.best_progress, 2), lap_count=c.laps, best_lap_time=c.best_lap_time,
                         average_speed=c.distance / c.elapsed if c.elapsed else 0.0, elapsed=round(c.elapsed, 2),
                         reward=self.get_rewards(name), timed_out=False, finished=c.finished,
                         termination_reason=c.termination_reason or None)
@@ -1437,6 +1617,9 @@ class DrivingEnvironment:
     def shutdown(self):
         with self.lock:
             self._stop_bridge()
+            for bridge in self._idle_bridges.values():
+                bridge.close()
+            self._idle_bridges.clear()
             session,self.browser_session=self.browser_session,None
             viewer,self.viewer=self.viewer,None
         if session is not None:session.close()
@@ -1579,7 +1762,7 @@ def Self_Test():
             angles = np.deg2rad([-45.,0.,45.])
             self._ray_cos = np.cos(angles)[None,:,None]
             self._ray_sin = np.sin(angles)[None,:,None]
-        def distances(self, origins, directions):
+        def distances(self, origins, directions, limit):
             o,d=np.asarray(origins),np.asarray(directions)
             result=np.full(len(o),np.inf)
             mask=d[:,1] < -0.5
@@ -1592,7 +1775,7 @@ def Self_Test():
     assert 18 <= rays[0] <= 24 and 130 <= rays[1] <= 138 and 18 <= rays[2] <= 24, rays
     assert all(0 <= r <= 400 for r in rays)
     class Open(Flat):
-        def distances(self, origins, directions):
+        def distances(self, origins, directions, limit):
             d = np.asarray(directions)
             return np.where(d[:,1] < -0.5, 2.25, np.inf)
     assert np.allclose(Open().sensors([c],1)[0], [400,400,400])
@@ -1601,7 +1784,7 @@ def Self_Test():
     e.send_info('test',2,370)
     assert c.target_speed==1 and c.target_angle==10
     assert e._control(c)['up'] and e._control(c)['right']
-    c.elapsed=10; c.distance=100; c.progress=100
+    c.elapsed=10; c.distance=100; c.progress=c.best_progress=100
     assert e.check_progress('test')['reward']>0
     from types import SimpleNamespace
     e.geometry = SimpleNamespace(minimum=(0, 0, 0))
@@ -1616,6 +1799,22 @@ def Self_Test():
     state['impulse'] = COLLISION_LIMIT + 1.0
     e._accept(c, state, 0.1)
     assert c.crashed and c.termination_reason == 'collision'
+    # A car that touches a scoring landmark between updates and then backs
+    # away should still be ranked by the furthest part of its run.
+    e.bridge = SimpleNamespace(meta={'finish_positions': [(12, 1, 0)]})
+    e.progress_landmarks = ((((2, 1, 0), .25),),)
+    runner = Car('runner', 2, [0, 1, 0], [0, 0, 0, 1])
+    e.cars[runner.car_id] = runner
+    e._set_progress_target(runner, runner.position)
+    state.update(position=[4, 1, 0], impulse=0)
+    e._accept(runner, state, .1)
+    assert runner.landmark_index == 1 and runner.progress == 40
+    state['position'] = [6, 1, 0]
+    e._accept(runner, state, .1)
+    best = runner.progress
+    state['position'] = [3, 1, 0]
+    e._accept(runner, state, .1)
+    assert runner.progress < best == e.check_progress('runner')['forward_progress']
     print('Python geometry, controls, reward and compatibility tests passed (no native engine).')
 
 
