@@ -2,6 +2,7 @@
 Dual backend: native PolySim or the offline PolyTrack 0.6.2 browser worker.
 Browser mode streams the actual game page. Both retain the 150m sensor range.
 Run --setup-viewer before training; --setup installs the native bridge if needed.
+Set POLYTRACK_PACE_ASSIST=0 to drive without the optional map pace guides.
 """
 import atexit
 from collections import OrderedDict
@@ -36,6 +37,9 @@ PIXELS_PER_METRE = 10.0
 MAX_RAY_METRES = 150.0
 RAY_PIXELS_PER_METRE = 400.0 / MAX_RAY_METRES
 COLLISION_LIMIT = 300.0
+FULL_STEERING_ERROR = 22.5
+STEERING_DEADBAND = 0.5
+PACE_STEERING_BLEND = 0.8
 WIDTH, HEIGHT = 1040, 760
 
 RUST_GEOMETRY = r'''
@@ -506,27 +510,38 @@ def _remove_track_checkpoints(code):
 class PaceGuide:
     """Optional braking speeds and a lookahead line for a known track section."""
 
+    MAX_DISTANCE = 9.0
+
     def __init__(self, points):
         self.segments = []
+        self.bounds = []
         self.length = 0.0
+        margin = self.MAX_DISTANCE
         for (x, y, z, speed), (nx, ny, nz, next_speed) in zip(points, points[1:]):
             length = math.hypot(nx - x, nz - z)
             if not length:
                 raise ValueError("Consecutive pace points must differ horizontally")
             self.segments.append((self.length, length, x, y, z, (nx-x)/length, (nz-z)/length,
                                   (ny-y)/length, speed, (next_speed-speed)/length))
+            self.bounds.append((min(x, nx) - margin, max(x, nx) + margin,
+                                min(z, nz) - margin, max(z, nz) + margin))
             self.length += length
 
     def sample(self, position, speed):
         x, y, z = position
         nearest = None
-        for at, length, sx, sy, sz, dx, dz, dy, limit, slope in self.segments:
+        for segment, (min_x, max_x, min_z, max_z) in zip(self.segments, self.bounds):
+            if not (min_x <= x <= max_x and min_z <= z <= max_z):
+                continue
+            at, length, sx, sy, sz, dx, dz, dy, limit, slope = segment
             offset = _clamp((x-sx)*dx + (z-sz)*dz, 0.0, length)
             distance = math.dist(position, (sx+dx*offset, sy+dy*offset, sz+dz*offset))
             if nearest is None or distance < nearest[0]:
                 nearest = distance, at+offset, limit+slope*offset
+        if nearest is None:
+            return None, None
         distance, station, limit = nearest
-        if distance > 9.0 or not 0.01 <= station <= self.length-0.01:
+        if distance > self.MAX_DISTANCE or not 0.01 <= station <= self.length-0.01:
             return None, None
         lookahead = _clamp(3.0 + speed*42.0, 4.0, 17.0)
         aim = min(self.length, station+lookahead)
@@ -634,6 +649,9 @@ class Car:
     segment_initial: float = 0.0
     passed_distance: float = 0.0
     last_frames: int = 0
+    steering_direction: int = 0
+    steering_balance: float = 0.0
+    pace: tuple = (None, None)
 
 
 VIEWER_PORT = int(os.environ.get('POLYTRACK_PORT', '8080'))
@@ -1272,6 +1290,7 @@ class DrivingEnvironment:
         self._geometry_cache = OrderedDict()
         self._idle_bridges = OrderedDict()
         self.road_guide = None
+        self.pace_assist = os.environ.get('POLYTRACK_PACE_ASSIST') != '0'
         self.progress_landmarks = ()
         self.cars = {}
         self._next_id = 1
@@ -1378,6 +1397,8 @@ class DrivingEnvironment:
         x, _, z = _rotate([0, 0, self.forward_sign], q)
         if math.hypot(x, z) < 1e-6:
             return fallback
+        if z < 0 and abs(x) < 1e-6:
+            return 0.0
         return math.degrees(math.atan2(x, -z)) % 360
 
     def set_map(self, number):
@@ -1423,6 +1444,7 @@ class DrivingEnvironment:
             c = Car(name, native, s['position'], s['quaternion'])
             c.angle = c.target_angle = self._yaw(c.quaternion)
             c.speed = _clamp(abs(s['speed_kmh']) / MAX_SPEED_KMH, 0, 1)
+            self._sample_pace(c)
             self._set_progress_target(c, c.position)
             c.last_frames = s['frames']
             if self.start_rays is None:
@@ -1439,8 +1461,7 @@ class DrivingEnvironment:
         with self.lock:
             c = self.cars[name]
             road = self.road_guide.sample(c.position, c.angle) if self.road_guide else (None, None, 0.0)
-            pace = self.road_guide.pace if self.road_guide else None
-            aim, speed_limit = pace.sample(c.position, c.speed) if pace else (None, None)
+            aim, speed_limit = c.pace
             return dict(road_heading_error=road[0], road_offset=road[1], road_guidance=road[2],
                         road_target_angle=aim, road_speed_limit=speed_limit, raycast1=c.rays[0], raycast2=c.rays[1], raycast3=c.rays[2], speed=c.speed,
                         angle=c.angle, crashed=c.crashed, lap=c.laps, elapsed=c.elapsed, progress=c.progress,
@@ -1458,12 +1479,37 @@ class DrivingEnvironment:
                 c.target_speed = _clamp(speed, 0.0, 1.0)
                 c.target_angle = angle % 360
 
+    def _sample_pace(self, c):
+        if self.road_guide and self.road_guide.pace:
+            c.pace = self.road_guide.pace.sample(c.position, c.speed)
+
     def _control(self, c):
-        error = _angle_difference(c.target_angle, c.angle)
-        speed_error = c.target_speed - c.speed
+        target_angle, target_speed = c.target_angle, c.target_speed
+        aim, speed_limit = c.pace
+        if self.pace_assist and aim is not None:
+            # Guided sections provide a steering correction and a speed ceiling.
+            # The policy still supplies the requested heading and speed.
+            target_angle += PACE_STEERING_BLEND * _angle_difference(aim, target_angle)
+            target_speed = min(target_speed, speed_limit)
+        error = _angle_difference(target_angle, c.angle)
+        direction = 0 if abs(error) < STEERING_DEADBAND else (1 if error > 0 else -1)
+        if direction != c.steering_direction or not direction:
+            c.steering_balance = 0.0
+        c.steering_direction = direction
+
+        # The trainer requests a continuous turn, but PolyTrack takes keys.
+        # Carry fractional keypresses over updates so gentle turns stay gentle.
+        if direction:
+            c.steering_balance += min(1.0, abs(error) / FULL_STEERING_ERROR)
+        steer = 0
+        if c.steering_balance >= 0.5:
+            steer = direction
+            c.steering_balance -= 1.0
+
+        speed_error = target_speed - c.speed
         return dict(id=c.native_id, up=speed_error > 0.005,
                     down=speed_error < -0.025 and c.speed > 0.04,
-                    left=error < -2.0, right=error > 2.0)
+                    left=steer < 0, right=steer > 0)
 
     def _set_progress_target(self, c, origin):
         if c.landmark_index < len(self.progress_landmarks):
@@ -1559,20 +1605,23 @@ class DrivingEnvironment:
                     self._accept(c,state,ticks/1000)
             alive = [c for c in active if not c.crashed]
             for c, rays in zip(alive, self.geometry.sensors(alive, self.forward_sign)):
+                self._sample_pace(c)
                 c.rays = rays
 
     def get_rewards(self, name):
         with self.lock:
             c = self.cars[name]
             average = c.distance / c.elapsed if c.elapsed else 0.0
-            progress_reward = c.best_progress
-            factor = min(1.0, c.best_progress / 1500.0)
-            ratio = _clamp(average / (MAX_SPEED_KMH / 3.6 * PIXELS_PER_METRE), 0, 1)
-            speed_bonus = 5000 * ratio ** 2 * factor
+            progress_reward = c.best_progress * 3
+            useful_speed = c.best_progress / max(c.elapsed, DT)
+            ratio = _clamp(useful_speed / (MAX_SPEED_KMH / 3.6 * PIXELS_PER_METRE), 0, 1)
+            # Speed breaks close ties in progress. A short, fast crash should
+            # lose to a clone that makes it farther around the track.
+            speed_bonus = ratio ** 2
             fastest = 30000 / max(1.0, c.best_lap_time) if c.best_lap_time is not None else 0.0
-            total = progress_reward * 3 + speed_bonus * 3 + c.laps * 5000 + fastest * 3
-            return dict(distance_reward=round(progress_reward * 3, 2), average_speed=average,
-                        speed_bonus=round(speed_bonus * 3, 2), crash_penalty=0.0,
+            total = progress_reward + speed_bonus + c.laps * 5000 + fastest * 3
+            return dict(distance_reward=round(progress_reward, 2), average_speed=average,
+                        speed_bonus=round(speed_bonus, 2), crash_penalty=0.0,
                         timeout_penalty=0.0, lap_bonus=c.laps * 5000.0,
                         fastest_lap_bonus=round(fastest * 3, 2), time_penalty=0.0, total=round(total, 2))
 
@@ -1780,10 +1829,26 @@ def Self_Test():
             return np.where(d[:,1] < -0.5, 2.25, np.inf)
     assert np.allclose(Open().sensors([c],1)[0], [400,400,400])
     e=DrivingEnvironment(); e.cars['test']=c
+    assert e._yaw((0, 1, 0, -1e-8)) == e._yaw((0, 1, 0, 1e-8)) == 0
     assert set(('raycast1','raycast2','raycast3','speed','angle','crashed')).issubset(e.get_info('test'))
     e.send_info('test',2,370)
     assert c.target_speed==1 and c.target_angle==10
-    assert e._control(c)['up'] and e._control(c)['right']
+    gentle = [e._control(c) for _ in range(9)]
+    assert sum(step['right'] for step in gentle) == 4
+    assert all(step['up'] and not step['left'] for step in gentle)
+    e.send_info('test', 1, 330)
+    assert all(e._control(c)['left'] for _ in range(9))
+    e.send_info('test', 1, 0)
+    straight = e._control(c)
+    assert not straight['left'] and not straight['right']
+    c.pace, c.speed = (30, 0.3), 0.5
+    e.pace_assist = True
+    assisted = e._control(c)
+    assert assisted['down'] and assisted['right']
+    e.pace_assist = False
+    unassisted = e._control(c)
+    assert unassisted['up'] and not unassisted['right']
+    assert c.target_speed == 1 and c.target_angle == 0
     c.elapsed=10; c.distance=100; c.progress=c.best_progress=100
     assert e.check_progress('test')['reward']>0
     from types import SimpleNamespace
@@ -1815,6 +1880,10 @@ def Self_Test():
     state['position'] = [3, 1, 0]
     e._accept(runner, state, .1)
     assert runner.progress < best == e.check_progress('runner')['forward_progress']
+    short_fast = Car('short-fast', 3, [0, 1, 0], [0, 0, 0, 1])
+    short_fast.best_progress, short_fast.distance, short_fast.elapsed = best - 2, 500, 1
+    e.cars[short_fast.car_id] = short_fast
+    assert e.get_rewards('runner')['total'] > e.get_rewards('short-fast')['total']
     print('Python geometry, controls, reward and compatibility tests passed (no native engine).')
 
 
