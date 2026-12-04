@@ -154,11 +154,14 @@ def Train(Text):
     AI_Weights = Create__Network(InputN, H1n, H2n, H3n, OutputN)
 
     for epoch in range(1):
-        for i in Text:
-            Tokenised_Description = Tokenize(Text[i], True)
-            Tokenised_Sentance = Tokenize(i, True)
+        for i in range(1):
+            Tokenised_Description = Tokenize(Text[i], False)
+            Tokenised_Sentance = Tokenize(Text[i], True)
             Writen_sentance = []
-            for i in range(len(Tokenised_Sentance)):
-                Valued_Description = ValueAnise(Tokenised_Description)
+            Valued_Description = ValueAnise(Tokenised_Description)
+            Ans = Use_AI(Valued_Description, Tokenize("Start", True), AI_Weights)
+            for l in range(len(Tokenised_Sentance)-1):
                 Ans = Use_AI(Valued_Description, Writen_sentance, AI_Weights)
                 Writen_sentance.append(Ans)
+            print(Writen_sentance)
+Train(Book)
