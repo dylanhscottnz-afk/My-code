@@ -31,13 +31,18 @@ Phrases = Load_File(Find_File("Phrases.json"))
 Phrase_Values = Load_File(Find_File("Phrase_Values.json"))
 Book = Load_File(Find_File("Book.json"))
 
+Epochs = 100
+TRAIN = True
+Train_From_scratch = True
 AI_Weights = {}
-
+Learning_Rate = 0.007
 InputN = 1536
 H1n = 128
 H2n = 128
 H3n = 64
 OutputN = 1000
+if Train_From_scratch == False:
+    AI_Weights = Load_File(Find_File("Weights.json"))
 
 
 def Use_AI(Description, CurrentSentance, Table):
@@ -82,8 +87,7 @@ def Use_AI(Description, CurrentSentance, Table):
     Total = sum(Exps)
     OuputAns = [Num / Total for Num in Exps]
 
-    return OuputAns
-
+    return OuputAns, H3Ans, H2Ans, H1Ans, Inputs
 
 def Create__Network(InputNum, H1Num, H2Num, H3Num, OutputNum):
 
@@ -93,8 +97,8 @@ def Create__Network(InputNum, H1Num, H2Num, H3Num, OutputNum):
         for i in range(Neurons):
             Table[f"{DictName}{i}"] = {}
             for w in range(Weights):
-                Table[f"{DictName}{i}"][f"w{w}"] = random.uniform(-1, 1)
-            Table[f"{DictName}{i}"]["bias"] = random.uniform(-1, 1)
+                Table[f"{DictName}{i}"][f"w{w}"] = random.gauss(0, math.sqrt(2 / Weights))
+            Table[f"{DictName}{i}"]["bias"] = 0
 
     Create_Weights(H1Num, InputNum, "H1_N")
 
@@ -119,7 +123,14 @@ def Train(Text):
             if Embedding == Values:
                 return Token
         return None
-        
+
+    def Tokens_To_Text(Tokens):
+        Text = []
+        id_to_str = {v: k for k, v in Phrases.items()}
+        for token in Tokens:
+            Tex = id_to_str.get(token)
+            Text.append(Tex)
+        return Text
 
 
     def Make_Phrase_Token(Text):
@@ -129,6 +140,7 @@ def Train(Text):
         Result = []
         Vocabulary = sorted(Phrases, key=len, reverse=True)
 
+
         while Text:
             for Token in Vocabulary:
                 if Text.startswith(Token):
@@ -136,7 +148,8 @@ def Train(Text):
                     Text = Text[len(Token):]
                     break
             else:
-                Result.append(Text[0])
+                if Text[0] in Phrases:
+                    Result.append(Text[0])
                 Text = Text[1:]
 
         if ReturnNum:
@@ -148,20 +161,110 @@ def Train(Text):
     def ValueAnise(Tokens):
         Table = []
         for i in range(len(Tokens)):
-            Table.extend(Phrase_Values[Tokens[i]])
+            Table.extend(Phrase_Values[str(Tokens[i])])
         return Table
 
-    AI_Weights = Create__Network(InputN, H1n, H2n, H3n, OutputN)
+    if Train_From_scratch:
+        AI_Weights = Create__Network(InputN, H1n, H2n, H3n, OutputN)
 
-    for epoch in range(1):
-        for i in range(1):
-            Tokenised_Description = Tokenize(Text[i], False)
-            Tokenised_Sentance = Tokenize(Text[i], True)
+    run = 0
+    for epoch in range(Epochs):
+        Items = list(Text.items())
+        random.shuffle(Items)
+        for Sentance, Description in Items:
+            run += 1
+            Tokenised_Description = Tokenize(Description, True)
+            Tokenised_Sentance = Tokenize(Sentance, True)
             Writen_sentance = []
             Valued_Description = ValueAnise(Tokenised_Description)
-            Ans = Use_AI(Valued_Description, Tokenize("Start", True), AI_Weights)
-            for l in range(len(Tokenised_Sentance)-1):
-                Ans = Use_AI(Valued_Description, Writen_sentance, AI_Weights)
-                Writen_sentance.append(Ans)
-            print(Writen_sentance)
-Train(Book)
+
+            for l in range(len(Tokenised_Sentance)):
+
+                Ans, H3Ans, H2Ans, H1Ans, Inputs = Use_AI(Valued_Description, ValueAnise(Tokenised_Sentance[:l]), AI_Weights)
+                if not all(math.isfinite(x) for x in Ans):
+                    raise ValueError("Invalid network output")
+                Loss = -math.log(max(Ans[Tokenised_Sentance[l]], 1e-15))
+                print(f"Target: {Tokens_To_Text([Tokenised_Sentance[l]])} | Prediction: {Tokens_To_Text([Ans.index(max(Ans))])} | Loss: {Loss:.4f}")
+                Writen_sentance.append(Ans.index(max(Ans)))
+                Output_Error = Ans.copy()
+                Output_Error[Tokenised_Sentance[l]] -= 1
+                if Tokenised_Sentance[l] == Phrases[" "]:
+                    Output_Error = [Error * 0.2 for Error in Output_Error]
+
+                H3_Error = []
+                for i in range(H3n):
+                    Error = 0
+                    for j in range(OutputN):
+                        Error += Output_Error[j] * AI_Weights[f"Output_N{j}"][f"w{i}"]
+                    if H3Ans[i] <= 0:
+                        Error = 0
+                    H3_Error.append(Error)
+
+                H2_Error = []
+                for i in range(H2n):
+                    Error = 0
+                    for j in range(H3n):
+                        Error += H3_Error[j] * AI_Weights[f"H3_N{j}"][f"w{i}"]
+                    if H2Ans[i] <= 0:
+                        Error = 0
+                    H2_Error.append(Error)
+
+                H1_Error = []
+                for i in range(H1n):
+                    Error = 0
+                    for j in range(H2n):
+                        Error += H2_Error[j] * AI_Weights[f"H2_N{j}"][f"w{i}"]
+                    if H1Ans[i] <= 0:
+                        Error = 0
+                    H1_Error.append(Error)
+
+                Input_Error = []
+                for i in range(InputN):
+                    Error = 0
+                    for j in range(H1n):
+                        Error += H1_Error[j] * AI_Weights[f"H1_N{j}"][f"w{i}"]
+                    Input_Error.append(Error)
+
+                for i, Token in enumerate(Tokenised_Description[:32]):
+                    for j in range(16):
+                        Phrase_Values[str(Token)][j] -= Learning_Rate * Input_Error[i * 16 + j]
+
+                for i, Token in enumerate(Writen_sentance[:l][-64:]):
+                    for j in range(16):
+                        Phrase_Values[str(Token)][j] -= Learning_Rate * Input_Error[512 + i * 16 + j]
+
+                Valued_Description = ValueAnise(Tokenised_Description)
+
+                for i in range(OutputN):
+                    for j in range(H3n):
+                        AI_Weights[f"Output_N{i}"][f"w{j}"] -= Learning_Rate * Output_Error[i] * H3Ans[j]
+                    AI_Weights[f"Output_N{i}"]["bias"] -= Learning_Rate * Output_Error[i]
+
+                for i in range(H3n):
+                    for j in range(H2n):
+                        AI_Weights[f"H3_N{i}"][f"w{j}"] -= Learning_Rate * H3_Error[i] * H2Ans[j]
+                    AI_Weights[f"H3_N{i}"]["bias"] -= Learning_Rate * H3_Error[i]
+
+                for i in range(H2n):
+                    for j in range(H1n):
+                        AI_Weights[f"H2_N{i}"][f"w{j}"] -= Learning_Rate * H2_Error[i] * H1Ans[j]
+                    AI_Weights[f"H2_N{i}"]["bias"] -= Learning_Rate * H2_Error[i]
+
+                for i in range(H1n):
+                    for j in range(InputN):
+                        AI_Weights[f"H1_N{i}"][f"w{j}"] -= Learning_Rate * H1_Error[i] * Inputs[j]
+                    AI_Weights[f"H1_N{i}"]["bias"] -= Learning_Rate * H1_Error[i]
+
+            print(f"{Tokens_To_Text(Writen_sentance)} | {''.join(Tokens_To_Text(Writen_sentance))}")
+
+    Weights_File = Find_File("Weights.json")
+    Write_File_Contents(Weights_File, AI_Weights)
+
+    Phrase_Values_File = Find_File("Phrase_Values.json")
+    Write_File_Contents(Phrase_Values_File, Phrase_Values)
+
+
+if TRAIN:
+    Train(dict(list(Book.items())[:1]))
+else:
+    AI_Weights = Load_File(Find_File("Weights.json"))
