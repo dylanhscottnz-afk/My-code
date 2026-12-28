@@ -8,16 +8,24 @@ import random
 from copy import deepcopy
 from collections import Counter
 
-PLAYER_COUNT = 600
+PLAYER_COUNT = 891
 SQUAD_SIZE = 15
 PLAYER_INPUTS = 25
-SLOT_OUTPUTS = 605
-INPUT_COUNT = 15007
-OUTPUT_COUNT = 9080
+SLOT_OUTPUTS = PLAYER_COUNT + 5
+INPUT_COUNT = PLAYER_COUNT * PLAYER_INPUTS + 7
+OUTPUT_COUNT = SQUAD_SIZE * SLOT_OUTPUTS + 5
 CHIPS = ("None", "BenchBoost", "Wildcard", "FreeHit", "TripleCaptain")
 POSITION_COUNTS = (2, 5, 5, 3)
 GLOBAL_KEYS = ("Money", "FreeTransfers", "Gameweek", "Wildcard",
                "FreeHit", "TripleCaptain", "BenchBoost")
+# Official FPL average_entry_score from the checked 2025/26 season snapshot.
+# https://raw.githubusercontent.com/Randdalf/fplcache/main/cache/2026/5/25/1951.json.xz
+GAMEWEEK_AVERAGES = (
+    54, 51, 48, 63, 42, 46, 60, 56, 46, 65,
+    38, 39, 35, 58, 49, 60, 66, 44, 40, 42,
+    48, 40, 44, 55, 58, 58, 45, 53, 54, 43,
+    38, 46, 66, 36, 50, 65, 53, 41,
+)
 _STATE = None
 
 
@@ -37,7 +45,7 @@ def load_archive(path):
     for w in range(1, 39):
         week = weeks[str(w)]
         if set(week["Players"]) != ids or set(week["Results"]) != ids:
-            raise ValueError(f"Gameweek {w}: expected 600 stable player IDs")
+            raise ValueError(f"Gameweek {w}: expected {PLAYER_COUNT} stable player IDs")
         for i in ids:
             row = week["Players"][i]
             if not 0 <= int(row["Position"]) < 4 or not 0 <= int(row["Club"]) < 20:
@@ -154,7 +162,7 @@ class Season:
 
     def _lineup(self, squad, slots):
         # Each original slot's role logits apply to its replacement, if any.
-        scores = {pid: slots[i][601:605] for i,pid in enumerate(squad)}
+        scores = {pid: slots[i][PLAYER_COUNT+1:SLOT_OUTPUTS] for i,pid in enumerate(squad)}
         ranked = {pos: sorted((i for i in squad if self.players[i]["pos"] == pos),
                               key=lambda i: -scores[i][2], reverse=True)
                   for pos in range(4)}
@@ -214,13 +222,16 @@ class Season:
         saved = (self.squad[:], self.purchase.copy(), self.bank)
         old, new, changes = self._transfer(slots, chip)
         count = len(changes)
-        hits = 0 if chip in ("Wildcard","FreeHit") else 4*max(0,count-self.free)
+        extra_transfers = 0 if chip in ("Wildcard","FreeHit") else max(0,count-self.free)
+        hits = 4 * extra_transfers
         if chip != "None":
             self.chips[chip] = 0
         lineup, captain, vice, bench, bench_gk = self._lineup(new, slots)
         points, minutes = self._play_matches()
         gross, auto, actual_captain = self._score(lineup,captain,vice,bench,bench_gk,chip,points,minutes)
         reward = gross-hits
+        average = GAMEWEEK_AVERAGES[self.week - 1]
+        error = average - reward
         self.total += reward
         roles = {i:"Starter" for i in lineup}
         roles.update({i:f"Sub {n+1}" for n,i in enumerate(bench)})
@@ -239,7 +250,8 @@ class Season:
             "ViceCaptain":self.players[vice]["name"],
             "ActualCaptain":self.players[actual_captain]["name"] if actual_captain is not None else None,
             "AutoSubs":[(self.players[a]["name"],self.players[b]["name"]) for a,b in auto],
-            "GrossPoints":gross,"TransferPenalty":hits,"Reward":reward,"SeasonPoints":self.total}
+            "GrossPoints":gross,"ExtraTransfers":extra_transfers,"TransferPenalty":hits,
+            "Reward":reward,"AveragePoints":average,"Error":error,"SeasonPoints":self.total}
         self.history.append(self.last_result)
         if chip=="FreeHit":
             self.squad,self.purchase,self.bank = saved
@@ -255,14 +267,14 @@ class Season:
             self._prepare_week()
         if print_result:
             Print_Last_Result(self.last_result)
-        return self.snapshot(), reward, self.week>38
+        return self.snapshot(), reward, self.week>38, average
 
 
 def Get_Inputs(Data_Table, Normalize=True):
-    """Flatten the 600 player rows in ID order, then the 7 global inputs."""
+    """Flatten all player rows in ID order, then the 7 global inputs."""
     players = Data_Table["Players"]
     result = []
-    for i in range(600):
+    for i in range(PLAYER_COUNT):
         p = players[str(i)] if str(i) in players else players[i]
         values = [p["InMyTeam"],p["Price"],p["Position"],*p["Last5Points"]]
         for o,r in zip(p["Next3Opponents"],p["OpponentPositions"]):
@@ -295,13 +307,23 @@ def Start_Season(seed=None, Roster=None, ArchivePath=None):
 
 
 def Do_Next_GameWeek(Output, Print=False):
-    """Apply neural-network logits, simulate a gameweek and return data/reward/done."""
+    """Apply neural-network logits, simulate a gameweek and return data/reward/done/official average points."""
     return _season().step(Output,Print)
 
 
 def End_Season():
     """Return net points earned so far; starting a new season resets everything."""
     return _season().total
+
+
+def Get_Current_Points():
+    """Return cumulative net FPL points without ending or resetting the season."""
+    return _season().total
+
+
+def Is_Season_Finished():
+    """Return True after the final gameweek has been simulated."""
+    return _STATE is not None and _STATE.week > 38
 
 
 def Get_Last_Result():
@@ -325,6 +347,7 @@ def Print_Last_Result(result=None):
         print(f"{c}: {'Yes' if used else 'No'}{extra}")
     print(f"Points: {result['GrossPoints']} | Transfer penalty: {result['TransferPenalty']} | "
           f"Reward: {result['Reward']} | Season total: {result['SeasonPoints']}")
+    print(f"Average: {result['AveragePoints']} | Error: {result['Error']} | Extra transfers: {result['ExtraTransfers']}")
 
 
 if __name__ == "__main__":
@@ -334,5 +357,6 @@ if __name__ == "__main__":
     while not done:
         # Random outputs demonstrate the interface, not a trained manager.
         output = [rng.uniform(-1,1) for _ in range(OUTPUT_COUNT)]
-        data, reward, done = Do_Next_GameWeek(output, Print=data["Global"]["Gameweek"]==1)
+        data, reward, done, average = Do_Next_GameWeek(output, Print=data["Global"]["Gameweek"]==1)
     print("Final season points:", End_Season())
+

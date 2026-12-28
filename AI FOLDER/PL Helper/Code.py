@@ -1,13 +1,18 @@
+
 import json
 import math
 import random
+import numpy as  np
 from pathlib import Path
 
 from Season_Simulator import (
-    Start_Season, Do_Next_GameWeek, End_Season,
-    Get_Inputs, Get_Last_Result, Print_Last_Result
+    Start_Season,
+    Get_Inputs,
+    Do_Next_GameWeek,
+    Get_Current_Points,
+    Is_Season_Finished,
+    End_Season
 )
-
 def Find_File(Name):
   workspace = Path(".")
   AllJsonFiles = list(workspace.rglob("*.json"))
@@ -29,56 +34,120 @@ def Write_File_Contents(file_path, info):
     with open(file_path, "w", encoding="utf-8") as file:
         json.dump(info, file, indent=4)
 
-Data_Table = Load_File(Find_File("PL_Player_Data.json"))
+Data_Table = {}
 Epochs = 1000
 lr = 0.01
 TRAIN = True
 Use_Pre_data = False
 Network = {}
-inputN = 15007
+InputN = 22282
 H1n = 256
 H2n = 128
 H3n = 64
-OutputN = 9080
+OutputN = 13445
 
 
+def Use_AI(Inputs, Network):
+    H1Ans = []
+    H2Ans = []
+    H3Ans = []
+    OutputAns = []
 
-def Use_Ai(Table, Inputs):
-    def run_layer(prefix, prev_values, use_relu=True):
-        outputs = []
-        i = 0
-        while f"{prefix}{i}" in Table:
-            neuron = Table[f"{prefix}{i}"]
-            total = neuron["bias"]
-            for w_idx, val in enumerate(prev_values):
-                total += val * neuron[f"w{w_idx}"]
-            
-            if use_relu:
-                outputs.append(max(0.0, total))
-            else:
-                outputs.append(total)
-            i += 1
-        return outputs
+    for i in range(H1n):
+        Neuron = Network[f"H1_N{i}"]
+        Num = Neuron["bias"]
 
-    h1_out = run_layer("H1_N", Inputs, use_relu=True)
-    current_values = h1_out
+        for l in range(InputN):
+            Num += Inputs[l] * Neuron[f"w{l}"]
 
-    h2_out = []
-    if "H2_N0" in Table:
-        h2_out = run_layer("H2_N", current_values, use_relu=True)
-        current_values = h2_out
+        H1Ans.append(max(0, Num))
 
-    h3_out = []
-    if "H3_N0" in Table:
-        h3_out = run_layer("H3_N", current_values, use_relu=True)
-        current_values = h3_out
+    for i in range(H2n):
+        Neuron = Network[f"H2_N{i}"]
+        Num = Neuron["bias"]
 
-    output_out = run_layer("Output_N", current_values, use_relu=False)
+        for l in range(H1n):
+            Num += H1Ans[l] * Neuron[f"w{l}"]
 
-    return output_out, h1_out, h2_out, h3_out, Inputs
+        H2Ans.append(max(0, Num))
+
+    for i in range(H3n):
+        Neuron = Network[f"H3_N{i}"]
+        Num = Neuron["bias"]
+
+        for l in range(H2n):
+            Num += H2Ans[l] * Neuron[f"w{l}"]
+
+        H3Ans.append(max(0, Num))
+
+    for i in range(OutputN):
+        Neuron = Network[f"Output_N{i}"]
+        Num = Neuron["bias"]
+
+        for l in range(H3n):
+            Num += H3Ans[l] * Neuron[f"w{l}"]
+
+        OutputAns.append(Num)
+
+    return OutputAns, H3Ans, H2Ans, H1Ans
 
 
+def Update_Parameters(Network, Inputs, H1Ans, H2Ans, H3Ans,
+                      Outputs, Actions, Reward, Baseline, Noise):
 
+    Advantage = (Reward - Baseline) / 20
+
+    D4 = [
+        Advantage * (Actions[i] - Outputs[i]) / Noise**2
+        for i in range(OutputN)
+    ]
+
+    D3 = [
+        sum(D4[j] * Network[f"Output_N{j}"][f"w{i}"]
+            for j in range(OutputN))
+        if H3Ans[i] > 0 else 0
+        for i in range(H3n)
+    ]
+
+    D2 = [
+        sum(D3[j] * Network[f"H3_N{j}"][f"w{i}"]
+            for j in range(H3n))
+        if H2Ans[i] > 0 else 0
+        for i in range(H2n)
+    ]
+
+    D1 = [
+        sum(D2[j] * Network[f"H2_N{j}"][f"w{i}"]
+            for j in range(H2n))
+        if H1Ans[i] > 0 else 0
+        for i in range(H1n)
+    ]
+
+    Layers = [
+        ("Output_N", D4, H3Ans),
+        ("H3_N", D3, H2Ans),
+        ("H2_N", D2, H1Ans),
+        ("H1_N", D1, Inputs)
+    ]
+
+    Norm = math.sqrt(sum(
+        sum(d**2 for d in Deltas) *
+        (1 + sum(v**2 for v in Values))
+        for _, Deltas, Values in Layers
+    ))
+
+    Scale = min(1, 5 / max(Norm, 0.000001))
+
+    for Layer, Deltas, Values in Layers:
+        for i, Delta in enumerate(Deltas):
+            Neuron = Network[f"{Layer}{i}"]
+
+            Change = lr * Delta * Scale
+
+            Neuron["bias"] += Change
+
+            for j, Value in enumerate(Values):
+                Neuron[f"w{j}"] += Change * Value
 
 
 def Create__Network(InputNum, H1Num, H2Num, H3Num, OutputNum):
@@ -111,31 +180,35 @@ if TRAIN:
     if Use_Pre_data:
         Network = Load_File("Network.json")
     else:
-        Network = Create__Network(15007, 256, 128, 64, 9080)
-    
-    for epoch in range(1):
-        Money = Data_Table["Global"]["Moeny"]
-        FreeTransfers = Data_Table["Global"]["FreeTransfers"]
-        Gameweek = Data_Table["Global"]["Gameweek"]
-        Wildcard = Data_Table["Global"]["Wildcard"]
-        FreeHit = Data_Table["Global"]["FreeHit"]
-        TripleCaptain = Data_Table["Global"]["TripleCaptain"]
-        BenchBoost = Data_Table["Global"]["BenchBoost"]
-        for PlayerID in set(Data_Table):
-            InMyTeam = Data_Table[str(PlayerID)]["InMyTeam"]
-            Price = Data_Table[str(PlayerID)]["Price"]
-            Position = Data_Table[str(PlayerID)]["Position"]
-            Last5Points = Data_Table[str(PlayerID)]["Last5Points"]
-            Next3Opponents = Data_Table[str(PlayerID)]["Next3Opponents"]
-            OpponentPositions = Data_Table[str(PlayerID)]["OpponentPositions"]
-            Club = Data_Table[str(PlayerID)]["Club"]
-            ClubForm = Data_Table[str(PlayerID)]["ClubForm"]
-            Available = Data_Table[str(PlayerID)]["Available"]
-            Starter = Data_Table[str(PlayerID)]["Starter"]
-            HomeAway = Data_Table[str(PlayerID)]["HomeAway"]
-            ClubPosition = Data_Table[str(PlayerID)]["ClubPosition"]
-            AverageMinutes = Data_Table[str(PlayerID)]["AverageMinutes"]
-            PointsPerGame = Data_Table[str(PlayerID)]["PointsPerGame"]
-            SellingPrice = Data_Table[str(PlayerID)]["SellingPrice"]
-            
-            outputs, h1_out, h2_out, h3_out, Inputs = Use_Ai(Network)
+        Network = Create__Network(InputN, H1n, H2n, H3n, OutputN)
+
+    Noise = 0.5
+
+    for epoch in range(Epochs):
+        Data_Table = Start_Season()
+
+        while not Is_Season_Finished():
+
+            inputs = Get_Inputs(Data_Table)
+
+            outputs, H3Ans, H2Ans, H1Ans = Use_AI(inputs, Network)
+
+            Actions = [
+                Output + random.gauss(0, Noise)
+                for Output in outputs
+            ]
+
+            Data_Table, Reward, Done, Average = Do_Next_GameWeek(Actions, True)
+
+            Error = Average - Reward
+
+            Update_Parameters(
+                Network, inputs, H1Ans, H2Ans, H3Ans,
+                outputs, Actions, Reward, Average, Noise
+            )
+
+
+            print("Current Points:", Get_Current_Points(), "Average Points:", Average)
+
+        print("Epoch:", epoch, "Final Points:", End_Season())  
+    Write_File_Contents("Network.json", Network)
